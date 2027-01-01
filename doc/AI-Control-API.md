@@ -1,0 +1,345 @@
+# AI Control API
+
+This fork can expose a **local-only** HTTP API so an assistant on the same Windows PC can drive the running Snapmaker Orca window and read results.
+
+The API is **off by default**. It listens on **127.0.0.1 only**. Every request must include a token header.
+
+The existing OAuth/login HTTP server is unchanged. This API uses a separate listener.
+
+## Turn it on
+
+1. Start Snapmaker Orca.
+2. Open **Preferences**.
+3. Enable **Enable local AI control API**.
+4. Leave the port at **13640** unless that port is already taken.
+5. Copy the token shown in Preferences.
+
+The token is stored in the app config as `ai_control_api_token`. Regenerating it invalidates the previous token.
+
+Config keys:
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `ai_control_api_enabled` | `false` | Turns the listener on |
+| `ai_control_api_port` | `13640` | Port on `127.0.0.1` |
+| `ai_control_api_token` | generated | Required request token |
+
+## Authentication
+
+Send the token on every request, including `GET`:
+
+```http
+X-AI-Control-Token: <token>
+```
+
+`Authorization: Bearer <token>` is also accepted.
+
+Missing or wrong tokens return HTTP 401.
+
+Base URL:
+
+```text
+http://127.0.0.1:13640
+```
+
+All bodies are JSON. Successful responses include `"ok": true`. Failures include `"ok": false` and an `"error"` string.
+
+GUI and model actions run on the wx main thread.
+
+## Safety: never start a print unless the bed is confirmed clear
+
+**An AI must never start a real print unless the owner has confirmed the print bed is clear.**
+
+- `POST /v1/print/send` only uploads or prepares the job. It **never** starts printing.
+- Starting a print is a separate call: `POST /v1/print/start`.
+- That call is rejected unless the body contains `"confirm_start_print": true`.
+- Even then, the slicer shows a confirmation dialog. A person at the PC must click **Bed is clear, start print**. If they cancel, the print does not start.
+
+Do not treat a successful send as a started print.
+
+## Endpoints
+
+### `GET /v1/status`
+
+Reports app version, whether a project is loaded, current presets, and slice state.
+
+```bash
+curl -s http://127.0.0.1:13640/v1/status -H "X-AI-Control-Token: $TOKEN"
+```
+
+```json
+{
+  "ok": true,
+  "app": "Snapmaker Orca",
+  "version": "2.5.0",
+  "project_loaded": true,
+  "project_name": "cube",
+  "printer_preset": "Snapmaker U1 0.4 nozzle",
+  "process_preset": "0.20mm Standard @U1",
+  "filament_presets": ["Generic PLA", "Generic PLA", "Generic PLA", "Generic PLA"],
+  "slicing": false,
+  "slice_done": true,
+  "current_plate": 0,
+  "plate_count": 1
+}
+```
+
+### `POST /v1/project/open`
+
+Opens a local `.3mf`, `.stl`, `.step`, `.stp`, or `.obj` file.
+
+```json
+{ "path": "C:\\models\\cube.3mf", "replace": true }
+```
+
+`replace` defaults to `true` and starts a new project first.
+
+### `POST /v1/project/save`
+
+Saves the project as `.3mf`.
+
+```json
+{ "path": "C:\\models\\cube-saved.3mf" }
+```
+
+If `path` is omitted, the current project filename is used.
+
+### `POST /v1/project/export`
+
+Same as save, but does not change the current project filename.
+
+```json
+{ "path": "C:\\models\\cube-export.3mf" }
+```
+
+### `GET /v1/objects` or `GET /v1/project`
+
+Lists plates and objects, including size, position, and filament/extruder (1 to 4).
+
+```json
+{
+  "ok": true,
+  "plates": [{ "index": 0, "name": "", "object_ids": [0], "sliced": true }],
+  "objects": [{
+    "id": 0,
+    "name": "cube.stl",
+    "plate": 0,
+    "extruder": 1,
+    "size_mm": { "x": 20.0, "y": 20.0, "z": 20.0 },
+    "position": { "x": 128.0, "y": 128.0, "z": 10.0 },
+    "parts": [{ "index": 0, "name": "cube.stl", "type": "ModelPart", "extruder": 1 }]
+  }]
+}
+```
+
+### `POST /v1/objects/{id}/extruder`
+
+```json
+{ "extruder": 2 }
+```
+
+### `POST /v1/objects/{id}/parts/{part}/extruder`
+
+```json
+{ "extruder": 3 }
+```
+
+### `GET /v1/filaments`
+
+```json
+{
+  "ok": true,
+  "filaments": [
+    { "slot": 1, "preset": "Generic PLA", "type": "PLA", "color": "#FFFFFF" },
+    { "slot": 2, "preset": "Generic PLA", "type": "PLA", "color": "#000000" },
+    { "slot": 3, "preset": "Generic PLA", "type": "PLA", "color": "#FF0000" },
+    { "slot": 4, "preset": "Generic PLA", "type": "PLA", "color": "#00FF00" }
+  ]
+}
+```
+
+### `POST /v1/filaments/{slot}`
+
+`slot` is 1 to 4. Any of `preset`, `type`, or `color` may be sent.
+
+```json
+{ "preset": "Generic PLA", "type": "PLA", "color": "#F5F5F5" }
+```
+
+### `POST /v1/objects/{id}/transform`
+
+Uniform scale:
+
+```json
+{ "scale": 1.2 }
+```
+
+Exact size in millimetres:
+
+```json
+{ "size_mm": { "x": 30, "y": 30, "z": 15 } }
+```
+
+Rotate in degrees. Default is relative. Set `"absolute_rotation": true` to replace the current rotation.
+
+```json
+{ "rotate_deg": { "z": 90 } }
+```
+
+### `POST /v1/arrange`
+
+Starts auto-arrange for the current plate.
+
+### `POST /v1/orient`
+
+Starts auto-orient. Optional body: `{ "object_id": 0 }`.
+
+### `GET /v1/supports`
+
+Reads support settings such as `enable_support`, `support_type`, `support_threshold_angle`, and `support_on_build_plate_only`.
+
+### `POST /v1/supports`
+
+```json
+{
+  "enable_support": true,
+  "support_type": "tree(auto)",
+  "support_threshold_angle": 30,
+  "support_on_build_plate_only": false
+}
+```
+
+### `GET /v1/settings`
+
+Reads the process-setting allowlist: layer height, infill, walls, brim, and the support keys. Pass `?keys=layer_height,wall_loops` to read specific keys.
+
+### `POST /v1/settings`
+
+```json
+{
+  "layer_height": 0.2,
+  "sparse_infill_density": "15%",
+  "wall_loops": 3,
+  "brim_type": "outer_only"
+}
+```
+
+Keys outside the allowlist are rejected. Use `/v1/config` for other known keys.
+
+### `GET /v1/config/{key}`
+
+### `POST /v1/config`
+
+Generic get/set with validation against the slicer's config definitions.
+
+```json
+{ "layer_height": 0.16, "enable_support": false }
+```
+
+Or:
+
+```http
+POST /v1/config/layer_height
+{ "value": 0.16 }
+```
+
+Unknown keys, invalid enum values, and out-of-range numbers are rejected.
+
+### `POST /v1/slice`
+
+Slices the current plate. By default the request waits until slicing finishes.
+
+```json
+{ "plate": 0, "all_plates": false, "wait": true, "timeout_sec": 1800 }
+```
+
+Set `"all_plates": true` to slice every plate in order. Set `"wait": false` to return immediately and poll `GET /v1/slice`.
+
+### `GET /v1/slice`
+
+Returns estimated time, filament use per extruder, warnings/errors, and the G-code path.
+
+```json
+{
+  "ok": true,
+  "slicing": false,
+  "current_plate": 0,
+  "plates": [{
+    "plate": 0,
+    "sliced": true,
+    "ready_for_print": true,
+    "estimated_time": "12m 4s",
+    "filament_used_g": 4.2,
+    "filament_per_extruder": [{ "extruder": 1, "used_mm": 1400.5 }],
+    "warnings": [],
+    "errors": [],
+    "gcode_path": "C:\\Users\\...\\plate_1.gcode"
+  }]
+}
+```
+
+### `POST /v1/gcode/export`
+
+```json
+{ "path": "C:\\prints\\cube.gcode", "plate": 0 }
+```
+
+### `GET /v1/devices`
+
+Lists devices the app already knows about, plus the Snapmaker gateway connection if one is active.
+
+### `GET /v1/print/status`
+
+Optional query: `?device_id=...`
+
+Returns basic print status when the app already exposes it (`print_status`, percent, remaining time).
+
+### `POST /v1/print/send`
+
+Uploads or prepares the sliced job on the existing Snapmaker/U1 connection path. **This never starts a print.**
+
+```json
+{ "device_id": "optional-device-id" }
+```
+
+If `confirm_start_print` is sent here, the request is rejected. Use `/v1/print/start` instead.
+
+For a U1, this opens the existing **upload** preprocessing page (`send` page), not the print page.
+
+```json
+{
+  "ok": true,
+  "upload_only": true,
+  "print_started": false,
+  "note": "The job was prepared/uploaded only. Printing was not started."
+}
+```
+
+### `POST /v1/print/start`
+
+Starts a print only after both of these happen:
+
+1. The request body contains `"confirm_start_print": true`.
+2. A person clicks **Bed is clear, start print** in the slicer dialog.
+
+```json
+{ "confirm_start_print": true, "device_id": "optional-device-id" }
+```
+
+If the flag is missing, the API returns HTTP 400 and does not show a start flow.
+
+If the person cancels the dialog, the API returns HTTP 403 and the print does not start.
+
+After confirmation, the existing Snapmaker print preprocessing page is opened. The print still does not start from the HTTP request alone.
+
+## Example session
+
+```bash
+TOKEN=...   # from Preferences
+curl -s http://127.0.0.1:13640/v1/status -H "X-AI-Control-Token: $TOKEN"
+curl -s http://127.0.0.1:13640/v1/project/open -H "X-AI-Control-Token: $TOKEN" -H "Content-Type: application/json" -d "{\"path\":\"C:\\\\models\\\\cube.stl\"}"
+curl -s http://127.0.0.1:13640/v1/slice -H "X-AI-Control-Token: $TOKEN" -H "Content-Type: application/json" -d "{\"wait\":true}"
+curl -s http://127.0.0.1:13640/v1/print/send -H "X-AI-Control-Token: $TOKEN" -H "Content-Type: application/json" -d "{}"
+# Only after the owner is ready, and only with a person at the PC:
+curl -s http://127.0.0.1:13640/v1/print/start -H "X-AI-Control-Token: $TOKEN" -H "Content-Type: application/json" -d "{\"confirm_start_print\":true}"
+```

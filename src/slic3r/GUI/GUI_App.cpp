@@ -16,6 +16,7 @@
 #include "slic3r/GUI/WebUrlDialog.hpp"
 
 #include "slic3r/GUI/SSWCP.hpp"
+#include "slic3r/GUI/AIControlApi.hpp"
 #include "slic3r/GUI/DownloadManager.hpp"
 #include "slic3r/Utils/PresetUpdater.hpp"
 #ifdef __APPLE__
@@ -2130,6 +2131,7 @@ GUI_App::~GUI_App()
 
     BOOST_LOG_TRIVIAL(info) << __FUNCTION__<< boost::format(": exit");
 
+    stop_ai_control_api();
     stop_page_http_server();
 }
 
@@ -2498,6 +2500,7 @@ int GUI_App::OnExit()
 
     ::Slic3r::SnapLog::v1::SnapLogClient::instance().shutdown();
 
+    stop_ai_control_api();
     stop_gateway_service();
     stop_sync_user_preset();
 
@@ -3220,6 +3223,8 @@ bool GUI_App::on_init_inner()
     // macOS reports after pending MacOpenURLs are consumed in the idle handler.
     report_app_launch();
 #endif
+
+    apply_ai_control_api();
 
     profiler.mark("on_init_inner return");
 
@@ -6633,6 +6638,16 @@ bool GUI_App::is_gateway_url(const wxString& url) const
 void GUI_App::stop_page_http_server()
 {
     m_page_http_server.stop();
+}
+
+void GUI_App::apply_ai_control_api()
+{
+    AIControlApi::instance().apply_from_config();
+}
+
+void GUI_App::stop_ai_control_api()
+{
+    AIControlApi::instance().stop();
 }
 
 void GUI_App::switch_staff_pick(bool on)

@@ -699,6 +699,8 @@ private:
     // page loading http server
     void            start_page_http_server();
     void            stop_page_http_server();
+    void            apply_ai_control_api();
+    void            stop_ai_control_api();
     /// Actual listen port (may differ from PAGE_HTTP_PORT if the default was in use).
     boost::asio::ip::port_type get_page_http_port() const { return m_page_http_server.get_port(); }
 

@@ -229,6 +229,11 @@ void AppConfig::set_defaults()
     if (get("enable_multi_machine").empty())
         set_bool("enable_multi_machine", false);
 
+    if (get("ai_control_api_enabled").empty())
+        set_bool("ai_control_api_enabled", false);
+    if (get("ai_control_api_port").empty())
+        set("ai_control_api_port", "13640");
+
     if (get("show_gcode_window").empty())
         set_bool("show_gcode_window", true);
 

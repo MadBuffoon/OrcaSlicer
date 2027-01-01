@@ -28,6 +28,7 @@
 
 #include "app_common/SentryWrapper.hpp"
 #include "SSWCP.hpp"
+#include "AIControlApi.hpp"
 
 #ifdef __WINDOWS__
 #ifdef _MSW_DARK_MODE
@@ -1346,6 +1347,31 @@ wxWindow* PreferencesDialog::create_general_page()
     auto item_multi_machine = create_item_checkbox(_L("Multi-device Management (Take effect after restarting Snapmaker Orca)."), page, _L("With this option enabled, you can send a task to multiple devices at the same time and manage multiple devices."), 50, "enable_multi_machine");
     auto item_auto_arrange  = create_item_checkbox(_L("Auto arrange plate after cloning"), page, _L("Auto arrange plate after object cloning"), 50, "auto_arrange");
 
+    auto title_ai_control = create_item_title(_L("AI Control API"), page, _L("Local HTTP API for a same-PC assistant"));
+    auto item_ai_control = create_item_checkbox(_L("Enable local AI control API"), page,
+        _L("When enabled, Snapmaker Orca listens on 127.0.0.1 only. Every request must include the token shown below. Leave this off unless a local assistant needs to drive the slicer."),
+        50, "ai_control_api_enabled",
+        [](bool new_val, bool) {
+            if (new_val)
+                AIControlApi::instance().ensure_token();
+            wxGetApp().CallAfter([] { wxGetApp().apply_ai_control_api(); });
+            return new_val;
+        });
+    auto item_ai_control_port = create_item_input(_L("AI control API port"), "", page,
+        _L("TCP port on 127.0.0.1. Default is 13640. Changing the port restarts the API if it is enabled."),
+        "ai_control_api_port",
+        [](wxString) { wxGetApp().apply_ai_control_api(); });
+    AIControlApi::instance().ensure_token();
+    auto item_ai_control_token = create_item_button(
+        _L("AI control API token:") + " " + wxString::FromUTF8(AIControlApi::instance().ensure_token()),
+        _L("Regenerate"), page,
+        _L("Copy this token into the X-AI-Control-Token header. Regenerating invalidates the previous token."),
+        _L("Create a new random token"),
+        []() {
+            AIControlApi::instance().regenerate_token();
+            wxGetApp().apply_ai_control_api();
+        });
+
     auto item_gcode_gpu_accel = create_item_checkbox(_L("GPU-accelerated G-code preview"), page,
         _L("Rebuild toolpath geometry on the GPU: much faster preview loading and lower memory on capable graphics cards. If the preview moves slower than before (for example on basic integrated graphics), turn this off to use the compatible renderer. Takes effect when the preview is reloaded."), 50, "gcode_preview_gpu_accel");
     auto item_model_station = create_item_checkbox(_L("Enable Snapmaker Space"), page, _L("When enabled, online models will be displayed on the Home page."), 50, "enable_model_station");
@@ -1461,6 +1487,10 @@ wxWindow* PreferencesDialog::create_general_page()
     sizer_page->Add(item_multi_machine, 0, wxTOP, FromDIP(3));
     sizer_page->Add(item_step_mesh_setting, 0, wxTOP, FromDIP(3));
     sizer_page->Add(item_auto_arrange, 0, wxTOP, FromDIP(3));
+    sizer_page->Add(title_ai_control, 0, wxTOP | wxEXPAND, FromDIP(20));
+    sizer_page->Add(item_ai_control, 0, wxTOP, FromDIP(3));
+    sizer_page->Add(item_ai_control_port, 0, wxTOP, FromDIP(3));
+    sizer_page->Add(item_ai_control_token, 0, wxTOP, FromDIP(3));
     sizer_page->Add(item_gcode_gpu_accel, 0, wxTOP, FromDIP(3));
     sizer_page->Add(item_model_station, 0, wxTOP, FromDIP(3));
 #ifndef __APPLE__

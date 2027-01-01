@@ -255,6 +255,8 @@ set(SLIC3R_GUI_SOURCES
     GUI/HighFlowCompat.hpp
     GUI/HintNotification.cpp
     GUI/HintNotification.hpp
+    GUI/AIControlApi.cpp
+    GUI/AIControlApi.hpp
     GUI/HttpServer.cpp
     GUI/HttpServer.hpp
     GUI/IMSlider.cpp
