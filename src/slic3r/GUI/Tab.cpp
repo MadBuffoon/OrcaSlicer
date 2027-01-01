@@ -1505,8 +1505,13 @@ void Tab::reload_config()
     if (m_config != nullptr && m_config->has("support_filament"))
         m_previous_support_filament = m_config->opt_int("support_filament");
     refresh_support_interface_kind();
-    if (m_active_page)
-        m_active_page->reload_config();
+    // Reload every page whose widgets already exist. reload_config() on a page
+    // is a no-op for fields that have not been created yet, and Page::activate()
+    // reloads again when that page is first shown.
+    for (PageShp &page : m_pages) {
+        if (page)
+            page->reload_config();
+    }
 }
 
 void Tab::update_mode()

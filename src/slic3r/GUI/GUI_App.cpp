@@ -16,6 +16,8 @@
 #include "slic3r/GUI/WebUrlDialog.hpp"
 
 #include "slic3r/GUI/SSWCP.hpp"
+#include "slic3r/GUI/AIControlApi.hpp"
+#include "slic3r/Utils/AIControlGatewayProxy.hpp"
 #include "slic3r/GUI/DownloadManager.hpp"
 #include "slic3r/Utils/PresetUpdater.hpp"
 #ifdef __APPLE__
@@ -1089,7 +1091,9 @@ void GUI_App::post_init()
         slow_bootup = true;
         BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ", slow bootup, won't render gl here.";
     }
-    if (!switch_to_3d) {
+    if (ai_headless()) {
+        BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ", skipping 3D scene init in AI headless mode";
+    } else if (!switch_to_3d) {
         BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ", begin load_gl_resources";
         mainframe->Freeze();
         plater_->canvas3D()->enable_render(false);
@@ -1155,7 +1159,7 @@ void GUI_App::post_init()
     // BBS: to be checked
 #if 1
     // show "Did you know" notification
-    if (app_config->get("show_hints") == "true" && !is_gcode_viewer()) {
+    if (!ai_headless() && app_config->get("show_hints") == "true" && !is_gcode_viewer()) {
         plater_->get_notification_manager()->push_hint_notification(false);
     }
 #endif
@@ -1194,7 +1198,7 @@ void GUI_App::post_init()
     // to popup a modal dialog on start without screwing combo boxes.
     // This is ugly but I honestly found no better way to do it.
     // Neither wxShowEvent nor wxWindowCreateEvent work reliably.
-    if (this->preset_updater) { // G-Code Viewer does not initialize preset_updater.
+    if (this->preset_updater && !ai_headless()) { // G-Code Viewer does not initialize preset_updater.
         CallAfter([this] {
            
             bool cw_showed = this->config_wizard_startup();
@@ -2130,6 +2134,7 @@ GUI_App::~GUI_App()
 
     BOOST_LOG_TRIVIAL(info) << __FUNCTION__<< boost::format(": exit");
 
+    stop_ai_control_api();
     stop_page_http_server();
 }
 
@@ -2498,6 +2503,7 @@ int GUI_App::OnExit()
 
     ::Slic3r::SnapLog::v1::SnapLogClient::instance().shutdown();
 
+    stop_ai_control_api();
     stop_gateway_service();
     stop_sync_user_preset();
 
@@ -2743,7 +2749,7 @@ bool GUI_App::on_init_inner()
         std::string ssl_cert_store = app_config->get("tls_accepted_cert_store_location");
         bool ssl_accept = app_config->get("tls_cert_store_accepted") == "yes" && ssl_cert_store == Slic3r::Http::tls_system_cert_store();
 
-        if (!msg.empty() && !ssl_accept) {
+        if (!msg.empty() && !ssl_accept && !ai_headless()) {
             RichMessageDialog
                 dlg(nullptr,
                     wxString::Format(_L("%s\nDo you want to continue?"), msg),
@@ -2835,7 +2841,7 @@ bool GUI_App::on_init_inner()
     }
 
     SplashScreen * scrn = nullptr;
-    if (app_config->get("show_splash_screen") == "true") {
+    if (!ai_headless() && app_config->get("show_splash_screen") == "true") {
         // make a bitmap with dark grey banner on the left side
         //BBS make BBL splash screen bitmap
         wxBitmap bmp = SplashScreen::MakeBitmap();
@@ -3125,8 +3131,13 @@ bool GUI_App::on_init_inner()
 #ifdef __WINDOWS__
     mainframe->topbar()->SaveNormalRect();
 #endif
-    mainframe->Show(true);
-    BOOST_LOG_TRIVIAL(info) << "main frame firstly shown";
+    if (ai_headless()) {
+        mainframe->Hide();
+        BOOST_LOG_TRIVIAL(info) << "main frame kept hidden for AI headless mode";
+    } else {
+        mainframe->Show(true);
+        BOOST_LOG_TRIVIAL(info) << "main frame firstly shown";
+    }
     profiler.mark("mainframe->Show");
 
     obj_list()->set_min_height();
@@ -3205,7 +3216,7 @@ bool GUI_App::on_init_inner()
     flush_logs();
 
     BOOST_LOG_TRIVIAL(info) << "finished the gui app init";
-    if (m_config_corrupted) {
+    if (m_config_corrupted && !ai_headless()) {
         m_config_corrupted = false;
         show_error(nullptr,
                    _u8L(
@@ -3220,6 +3231,8 @@ bool GUI_App::on_init_inner()
     // macOS reports after pending MacOpenURLs are consumed in the idle handler.
     report_app_launch();
 #endif
+
+    apply_ai_control_api();
 
     profiler.mark("on_init_inner return");
 
@@ -4345,8 +4358,10 @@ void GUI_App::recreate_GUI(const wxString &msg_name)
 
     if (!preset_bundle->is_bbl_vendor()) {
         if (is_snapmaker_u1) {
-            wxString url = wxGetApp().gateway_web_url("device_control");
-            mainframe->load_printer_url(url);
+            if (!ai_headless()) {
+                wxString url = wxGetApp().gateway_web_url("device_control");
+                mainframe->load_printer_url(url);
+            }
         } else {
             std::string base_url = LOCALHOST_URL + std::to_string(wxGetApp().m_page_http_server.get_port());
             auto url = wxString::Format("%s/web/orca/missing_connection.html", from_u8(base_url));
@@ -6345,6 +6360,7 @@ void GUI_App::stop_gateway_service()
     if (m_gateway_service)
         m_gateway_service->stop();
     m_gateway_service.reset();
+    ai_control_gateway_proxy_stop();
     clear_gateway_device();
 }
 
@@ -6594,7 +6610,9 @@ void GUI_App::register_gateway_notifications()
 
 wxString GUI_App::gateway_web_url(const wxString& page_key) const
 {
-    const std::string url = m_gateway_service ? m_gateway_service->web_url(into_u8(page_key)) : std::string{};
+    std::string url = m_gateway_service ? m_gateway_service->web_url(into_u8(page_key)) : std::string{};
+    if (!url.empty() && app_config != nullptr && app_config->get_bool("debug_gateway_proxy") && m_gateway_service)
+        url = ai_control_gateway_proxy_rewrite(url, m_gateway_service->port());
     if (!url.empty())
         return from_u8(url);
 
@@ -6605,7 +6623,10 @@ wxString GUI_App::gateway_web_url(const wxString& page_key) const
 
 std::string GUI_App::gateway_localfile_url(const std::string& file_path) const
 {
-    return m_gateway_service ? m_gateway_service->localfile_url(file_path) : std::string{};
+    std::string url = m_gateway_service ? m_gateway_service->localfile_url(file_path) : std::string{};
+    if (!url.empty() && app_config != nullptr && app_config->get_bool("debug_gateway_proxy") && m_gateway_service)
+        url = ai_control_gateway_proxy_rewrite(url, m_gateway_service->port());
+    return url;
 }
 
 Gateway::PreprintStoreResult GUI_App::gateway_store_preprint_context(const std::string& id, const nlohmann::json& payload) const
@@ -6621,6 +6642,8 @@ bool GUI_App::is_gateway_url(const wxString& url) const
     if (base_url.empty())
         return false;
     const std::string candidate = into_u8(url);
+    if (ai_control_gateway_proxy_matches(candidate))
+        return true;
     if (candidate.rfind(base_url, 0) != 0)
         return false;
     if (candidate.size() == base_url.size())
@@ -6633,6 +6656,21 @@ bool GUI_App::is_gateway_url(const wxString& url) const
 void GUI_App::stop_page_http_server()
 {
     m_page_http_server.stop();
+}
+
+void GUI_App::apply_ai_control_api()
+{
+    AIControlApi::instance().apply_from_config();
+}
+
+bool GUI_App::ai_headless() const
+{
+    return init_params != nullptr && init_params->ai_headless;
+}
+
+void GUI_App::stop_ai_control_api()
+{
+    AIControlApi::instance().stop();
 }
 
 void GUI_App::switch_staff_pick(bool on)

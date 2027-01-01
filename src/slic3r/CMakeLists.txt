@@ -255,6 +255,8 @@ set(SLIC3R_GUI_SOURCES
     GUI/HighFlowCompat.hpp
     GUI/HintNotification.cpp
     GUI/HintNotification.hpp
+    GUI/AIControlApi.cpp
+    GUI/AIControlApi.hpp
     GUI/HttpServer.cpp
     GUI/HttpServer.hpp
     GUI/IMSlider.cpp
@@ -604,6 +606,10 @@ set(SLIC3R_GUI_SOURCES
     Utils/GatewayAccount.hpp
     Utils/GatewayService.cpp
     Utils/GatewayService.hpp
+    Utils/AIControlTrafficLog.cpp
+    Utils/AIControlTrafficLog.hpp
+    Utils/AIControlGatewayProxy.cpp
+    Utils/AIControlGatewayProxy.hpp
     Utils/HexFile.cpp
     Utils/HexFile.hpp
     Utils/Http.cpp

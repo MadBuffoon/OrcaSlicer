@@ -1199,6 +1199,7 @@ int CLI::run(int argc, char **argv)
         //BBS: remove GCodeViewer as seperate APP logic
         //params.start_as_gcodeviewer = start_as_gcodeviewer;
 
+        params.ai_headless = m_config.opt_bool("ai_headless") || m_config.opt_bool("ai_monitor");
         BOOST_LOG_TRIVIAL(info) << "begin to launch Snapmaker_Orca GUI soon";
         return Slic3r::GUI::GUI_Run(params);
 #else // SLIC3R_GUI

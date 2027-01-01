@@ -2260,6 +2260,77 @@ static OverhangCluster* add_overhang(std::vector<OverhangCluster>& clusters, ExP
     return cluster;
 };
 
+// Tree support treats a contour as a cantilever when every outline point lies
+// outside the layer below. Normal support records a cantilever only when the
+// farthest point is more than 3 mm from the supported edge, so a fully floating
+// island can be absent from layer.cantilevers. This check is used only by the
+// critical-regions filter and does not change the stored classification.
+static bool overhang_contour_is_floating(const ExPolygon &overhang, const ExPolygons &lower_supported)
+{
+    if (overhang.contour.points.empty())
+        return false;
+    for (const Point &pt : overhang.contour.points) {
+        for (const ExPolygon &lower : lower_supported) {
+            if (lower.contains(pt))
+                return false;
+        }
+    }
+    return true;
+}
+
+// Keep the same critical areas tree(auto) keeps: cantilevers, sharp tails,
+// fully floating islands, and painted enforcers. Ordinary overhangs are dropped.
+static void keep_normal_critical_overhangs(
+    const PrintObject &object,
+    const SupportAnnotations &annotations,
+    std::vector<ExPolygons> &overhangs_per_layers,
+    size_t layer_id_start,
+    size_t num_layers)
+{
+    // Tree support expands painted enforcers by the default tip diameter.
+    const float enforcer_offset = float(scale_(0.8));
+    for (size_t layer_id = layer_id_start; layer_id < num_layers; ++layer_id) {
+        const Layer *layer = object.get_layer(int(layer_id));
+        ExPolygons &overhangs = overhangs_per_layers[layer_id];
+        ExPolygons kept;
+
+        const bool has_enforcer = layer_id < annotations.enforcers_layers.size()
+            && !annotations.enforcers_layers[layer_id].empty();
+        ExPolygons enforced;
+        if (has_enforcer)
+            enforced = offset_ex(to_expolygons(annotations.enforcers_layers[layer_id]), enforcer_offset);
+
+        ExPolygons lower_supported;
+        if (layer->lower_layer != nullptr && !layer->regions().empty()) {
+            const float fw = float(layer->regions().front()->flow(frExternalPerimeter).scaled_width());
+            lower_supported = offset_ex(layer->lower_layer->lslices, fw);
+        }
+
+        if (!overhangs.empty()) {
+            // Reuse the cantilever and sharp-tail marks already stored on the layer.
+            append(kept, intersection_ex(overhangs, layer->cantilevers));
+            append(kept, intersection_ex(overhangs, layer->sharp_tails));
+            for (const ExPolygon &overhang : overhangs) {
+                if (layer->lower_layer != nullptr && !lower_supported.empty() &&
+                    overhang_contour_is_floating(overhang, lower_supported))
+                    kept.push_back(overhang);
+                else if (has_enforcer)
+                    append(kept, intersection_ex(ExPolygons{overhang}, enforced));
+            }
+        }
+
+        if (layer->lower_layer == nullptr)
+            append(kept, intersection_ex(layer->sharp_tails, layer->lslices));
+        else
+            append(kept, diff_ex(layer->sharp_tails, layer->lower_layer->lslices));
+
+        if (layer_id < annotations.blockers_layers.size() && !annotations.blockers_layers[layer_id].empty())
+            kept = diff_ex(kept, annotations.blockers_layers[layer_id]);
+
+        overhangs = union_ex(kept);
+    }
+}
+
 // Generate top contact layers supporting overhangs.
 // For a soluble interface material synchronize the layer heights with the object, otherwise leave the layer height undefined.
 // If supports over bed surface only are requested, don't generate contact layers over an object.
@@ -2410,6 +2481,14 @@ SupportGeneratorLayersPtr PrintObjectSupportMaterial::top_contact_layers(
 
     if (object.print()->canceled())
         return SupportGeneratorLayersPtr();
+
+    // normal(auto) builds overhangs here, not in TreeSupport::detect_overhangs.
+    // Apply the critical-region filter only when the option is on, after sharp
+    // tails have been extended, so the default overhang set stays unchanged.
+    if (m_object_config->support_critical_regions_only.value &&
+        m_object_config->support_type.value == stNormalAuto) {
+        keep_normal_critical_overhangs(object, annotations, overhangs_per_layers, layer_id_start, num_layers);
+    }
 
     // BBS group overhang clusters
     const bool config_remove_small_overhangs = m_object_config->support_remove_small_overhang.value;

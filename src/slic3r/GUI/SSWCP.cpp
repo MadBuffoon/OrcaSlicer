@@ -11,6 +11,7 @@
 #include "libslic3r/SSWCPProtocol.hpp"
 #include "app_common/SentryWrapper.hpp"
 #include "slic3r/Utils/SnapLogClient.hpp"
+#include "slic3r/Utils/AIControlTrafficLog.hpp"
 #include <algorithm>
 #include <cerrno>
 #include <iterator>
@@ -1094,6 +1095,7 @@ void SSWCP_Instance::send_to_js()
 
     std::string json_str = response.dump(4, ' ', true);
     std::string str_res = "window.postMessage(JSON.stringify(" + json_str + "), '*');";
+    ai_control_log_traffic("bridge", "out", json_str);
 
     WCP_Logger::getInstance().add_log(str_res, false, "", "WCP", "info");
 
@@ -5266,6 +5268,7 @@ void SSWCP_UserLogin_Instance::push_timelapse_state(const std::string& sn,
 
         std::string json_str = response.dump(4, ' ', true);
         std::string script = "window.postMessage(JSON.stringify(" + json_str + "), '*');";
+        ai_control_log_traffic("bridge", "out", json_str);
 
         std::string event_id = sub->event_id;
         if (!gui_app_available()) // defensive: current callers dispatch via CallAfter on the main thread
@@ -5761,6 +5764,7 @@ void SSWCP::handle_web_message(std::string message, wxWebView* webview) {
             return;
         }
         WCP_Logger::getInstance().add_log(message, false, "", "WCP", "info");
+        ai_control_log_traffic("bridge", "in", message);
 
         json j_message = json::parse(message);
 

@@ -60,6 +60,11 @@ using Slic3r::GUI::format_wxstr;
 namespace Slic3r {
 namespace GUI {
 
+static bool preset_is_ai(const Preset &preset)
+{
+    return preset.is_ai_preset || boost::algorithm::starts_with(preset.name, "[AI] ");
+}
+
 #define BORDER_W 10
 
 namespace
@@ -485,6 +490,7 @@ void PresetComboBox::update(std::string select_preset_name)
     const std::deque<Preset>& presets = m_collection->get_presets();
 
     std::map<wxString, std::pair<wxBitmap*, bool>>  nonsys_presets;
+    std::map<wxString, std::pair<wxBitmap*, bool>>  ai_presets;
     std::map<wxString, wxBitmap*>                   incomp_presets;
 
     wxString selected = "";
@@ -512,6 +518,12 @@ void PresetComboBox::update(std::string select_preset_name)
             Append(get_preset_name(preset), *bmp);
             validate_selection(preset.name == select_preset_name);
         }
+        else if (preset_is_ai(preset))
+        {
+            ai_presets.emplace(get_preset_name(preset), std::pair<wxBitmap*, bool>(bmp, is_enabled));
+            if (preset.name == select_preset_name || (select_preset_name.empty() && is_enabled))
+                selected = get_preset_name(preset);
+        }
         else
         {
             nonsys_presets.emplace(get_preset_name(preset), std::pair<wxBitmap*, bool>(bmp, is_enabled));
@@ -537,6 +549,17 @@ void PresetComboBox::update(std::string select_preset_name)
         set_label_marker(Append(separator(L("Incompatible presets")), wxNullBitmap));
         for (std::map<wxString, wxBitmap*>::iterator it = incomp_presets.begin(); it != incomp_presets.end(); ++it) {
             set_label_marker(Append(it->first, *it->second), LABEL_ITEM_DISABLED);
+        }
+    }
+    if (!ai_presets.empty())
+    {
+        set_label_marker(Append(separator(L("AI presets")), wxNullBitmap));
+        for (std::map<wxString, std::pair<wxBitmap*, bool>>::iterator it = ai_presets.begin(); it != ai_presets.end(); ++it) {
+            int item_id = Append(it->first, *it->second.first);
+            bool is_enabled = it->second.second;
+            if (!is_enabled)
+                set_label_marker(item_id, LABEL_ITEM_DISABLED);
+            validate_selection(it->first == selected);
         }
     }
 
@@ -1289,6 +1312,7 @@ void PlaterPresetComboBox::update()
     bool wide_icons = selected_preset && !selected_preset->is_compatible;
 
     std::map<wxString, wxBitmap*> nonsys_presets;
+    std::map<wxString, wxBitmap*> ai_presets;
     //BBS: add project embedded presets logic
     std::map<wxString, wxBitmap*>  project_embedded_presets;
     std::map<wxString, wxBitmap *> system_presets;
@@ -1367,6 +1391,14 @@ void PlaterPresetComboBox::update()
             if (is_selected) {
                 selected_user_preset = name;
                 tooltip = wxString::FromUTF8(preset.name.c_str());
+            }
+        }
+        else if (preset_is_ai(preset))
+        {
+            ai_presets.emplace(name, bmp);
+            if (is_selected) {
+                selected_user_preset = name;
+                tooltip = get_tooltip(preset);
             }
         }
         else
@@ -1485,6 +1517,16 @@ void PlaterPresetComboBox::update()
         else {
             set_label_marker(Append(separator(L("Select/Remove printers (system presets)")), *bmp), LABEL_ITEM_WIZARD_PRINTERS);
             set_label_marker(Append(separator(L("Create printer")), *bmp), LABEL_ITEM_WIZARD_ADD_PRINTERS);
+        }
+    }
+
+    // AI presets stay at the very bottom, below User presets, System presets, and the add/remove actions.
+    if (!ai_presets.empty())
+    {
+        set_label_marker(Append(separator(L("AI presets")), wxNullBitmap));
+        for (std::map<wxString, wxBitmap*>::iterator it = ai_presets.begin(); it != ai_presets.end(); ++it) {
+            SetItemTooltip(Append(it->first, *it->second), preset_descriptions[it->first]);
+            validate_selection(it->first == selected_user_preset);
         }
     }
 
@@ -1889,6 +1931,7 @@ void TabPresetComboBox::update()
     const std::deque<Preset>& presets = m_collection->get_presets();
 
     std::map<wxString, std::pair<wxBitmap*, bool>> nonsys_presets;
+    std::map<wxString, std::pair<wxBitmap*, bool>> ai_presets;
     //BBS: add project embedded presets logic
     std::map<wxString, std::pair<wxBitmap*, bool>>  project_embedded_presets;
     //BBS:  move system to the end
@@ -1939,6 +1982,12 @@ void TabPresetComboBox::update()
         {
             //std::pair<wxBitmap*, bool> pair(bmp, is_enabled);
             project_embedded_presets.emplace(name, std::pair<wxBitmap *, bool>(bmp, is_enabled));
+            if (i == idx_selected)
+                selected = name;
+        }
+        else if (preset_is_ai(preset))
+        {
+            ai_presets.emplace(name, std::pair<wxBitmap *, bool>(bmp, is_enabled));
             if (i == idx_selected)
                 selected = name;
         }
@@ -2046,6 +2095,18 @@ void TabPresetComboBox::update()
     {
         set_label_marker(Append(separator(L("System presets")), wxNullBitmap));
         for (std::map<wxString, std::pair<wxBitmap*, bool>>::iterator it = system_presets.begin(); it != system_presets.end(); ++it) {
+            int item_id = Append(it->first, *it->second.first);
+            SetItemTooltip(item_id, preset_descriptions[it->first]);
+            bool is_enabled = it->second.second;
+            if (!is_enabled)
+                set_label_marker(item_id, LABEL_ITEM_DISABLED);
+            validate_selection(it->first == selected);
+        }
+    }
+    if (!ai_presets.empty())
+    {
+        set_label_marker(Append(separator(L("AI presets")), wxNullBitmap));
+        for (std::map<wxString, std::pair<wxBitmap*, bool>>::iterator it = ai_presets.begin(); it != ai_presets.end(); ++it) {
             int item_id = Append(it->first, *it->second.first);
             SetItemTooltip(item_id, preset_descriptions[it->first]);
             bool is_enabled = it->second.second;
@@ -2183,6 +2244,7 @@ void GUI::CalibrateFilamentComboBox::update()
     const Preset* selected_filament_preset = nullptr;
 
     m_nonsys_presets.clear();
+    m_ai_presets.clear();
     m_system_presets.clear();
 
     wxString selected_preset = m_selected_preset ? get_preset_name(*m_selected_preset) : GetValue();
@@ -2214,6 +2276,9 @@ void GUI::CalibrateFilamentComboBox::update()
         if (preset.is_default || preset.is_system) {
             m_system_presets.emplace(display_name, std::make_pair( preset.name, bmp ));
         }
+        else if (preset_is_ai(preset)) {
+            m_ai_presets.emplace(display_name, std::make_pair( preset.name, bmp ));
+        }
         else {
             m_nonsys_presets.emplace(display_name, std::make_pair( preset.name, bmp ));
         }
@@ -2232,6 +2297,14 @@ void GUI::CalibrateFilamentComboBox::update()
     {
         set_label_marker(Append(separator(L("System presets")), wxNullBitmap));
         for (auto it = m_system_presets.begin(); it != m_system_presets.end(); ++it) {
+            Append(it->first, *(it->second.second));
+            validate_selection(it->first == selected_preset);
+        }
+    }
+    if (!m_ai_presets.empty())
+    {
+        set_label_marker(Append(separator(L("AI presets")), wxNullBitmap));
+        for (auto it = m_ai_presets.begin(); it != m_ai_presets.end(); ++it) {
             Append(it->first, *(it->second.second));
             validate_selection(it->first == selected_preset);
         }

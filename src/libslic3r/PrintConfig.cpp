@@ -9264,6 +9264,16 @@ CLIMiscConfigDef::CLIMiscConfigDef()
     def->label = L("Data directory");
     def->tooltip = L("Load and store settings at the given directory. This is useful for maintaining different profiles or including configurations from a network storage.");
 
+    def = this->add("ai_headless", coBool);
+    def->label = L("AI headless monitor");
+    def->tooltip = L("Start with no visible window and expose only the read-only AI control endpoints.");
+    def->set_default_value(new ConfigOptionBool(false));
+
+    def = this->add("ai_monitor", coBool);
+    def->label = L("AI monitor");
+    def->tooltip = L("Same as --ai-headless.");
+    def->set_default_value(new ConfigOptionBool(false));
+
 
     def = this->add("outputdir", coString);
     def->label = L("Output directory");

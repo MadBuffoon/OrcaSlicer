@@ -1,5 +1,6 @@
 #include "GatewayService.hpp"
 
+#include "AIControlTrafficLog.hpp"
 #include "Http.hpp"
 
 #include "app_common/SentryWrapper.hpp"
@@ -274,8 +275,10 @@ private:
                 self->fail(error.message());
                 return;
             }
+            const std::string frame = beast::buffers_to_string(self->buffer.data());
+            ai_control_log_traffic("gateway", "in", frame);
             if (self->listener.message)
-                self->listener.message(beast::buffers_to_string(self->buffer.data()));
+                self->listener.message(frame);
             self->buffer.clear();
             if (!self->closing)
                 self->do_read();
@@ -428,6 +431,9 @@ bool GatewayWebSocketTransport::send(const std::string& message)
     }
     if (!session || !io_context)
         return false;
+    // Log at the socket so every JSON-RPC id is recorded, including any send
+    // that does not go through GatewayService::send_request.
+    ai_control_log_traffic("gateway", "out", message);
     session->send_from_any_thread(message);
     // Keep io_context alive through post, but release Session before io_context can be destroyed.
     session.reset();
@@ -636,7 +642,8 @@ std::int64_t GatewayService::send_request(const std::string& method, const nlohm
         std::lock_guard<std::mutex> lock(pending_mutex_);
         pending_requests_.emplace(id, PendingRequest{std::move(callback)});
     }
-    if (!dependencies_.websocket->send(build_jsonrpc_request(id, method, params).dump())) {
+    const std::string request_text = build_jsonrpc_request(id, method, params).dump();
+    if (!dependencies_.websocket->send(request_text)) {
         complete_pending(id, {GatewayErrorCode::TransportError, "failed to queue websocket request"}, nlohmann::json::object());
         return id;
     }
@@ -666,7 +673,8 @@ GatewayService::ApiResult GatewayService::request_sync(const std::string&       
                                                      },
                                                      true});
     }
-    if (!dependencies_.websocket->send(build_jsonrpc_request(id, method, params).dump())) {
+    const std::string request_text = build_jsonrpc_request(id, method, params).dump();
+    if (!dependencies_.websocket->send(request_text)) {
         std::lock_guard<std::mutex> lock(pending_mutex_);
         pending_requests_.erase(id);
         result.error = {GatewayErrorCode::TransportError, "failed to queue websocket request"};
@@ -1183,7 +1191,9 @@ GatewayService::ApiResult GatewayService::get_json(const std::string& path)
         }
         port = port_;
     }
+    ai_control_log_traffic("gateway", "out", std::string("GET ") + path);
     const HttpResponse response = dependencies_.http->get(make_url(config_.host, port, path));
+    ai_control_log_traffic("gateway", "in", response.body.empty() ? response.error : response.body);
     if (!response.error.empty() || response.status < 200 || response.status >= 300) {
         result.error = {GatewayErrorCode::HttpError,
                         response.error.empty() ? "request failed with HTTP status " + std::to_string(response.status) : response.error};
@@ -1213,7 +1223,9 @@ GatewayService::ApiResult GatewayService::post_json(const std::string& path, con
     if (base_url.empty())
         return {{GatewayErrorCode::HealthNotReady, "gateway web base URL is not available"}, {}};
 
+    ai_control_log_traffic("gateway", "out", std::string("POST ") + path + " " + body.dump());
     const HttpResponse response = dependencies_.http->post_json(join_url(base_url, path), body.dump());
+    ai_control_log_traffic("gateway", "in", response.body.empty() ? response.error : response.body);
     if (!response.error.empty() || response.status < 200 || response.status >= 300) {
         result.error = {GatewayErrorCode::HttpError,
                         response.error.empty() ? "request failed with HTTP status " + std::to_string(response.status) : response.error};
@@ -1243,7 +1255,9 @@ GatewayService::ApiResult GatewayService::put_json(const std::string& path, cons
     if (base_url.empty())
         return {{GatewayErrorCode::HealthNotReady, "gateway web base URL is not available"}, {}};
 
+    ai_control_log_traffic("gateway", "out", std::string("PUT ") + path + " " + body.dump());
     const HttpResponse response = dependencies_.http->put_json(join_url(base_url, path), body.dump());
+    ai_control_log_traffic("gateway", "in", response.body.empty() ? response.error : response.body);
     if (!response.error.empty() || response.status < 200 || response.status >= 300) {
         result.error = {GatewayErrorCode::HttpError,
                         response.error.empty() ? "request failed with HTTP status " + std::to_string(response.status) : response.error};

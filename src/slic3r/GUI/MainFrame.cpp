@@ -580,7 +580,7 @@ DPIFrame(NULL, wxID_ANY, "", wxDefaultPosition, wxDefaultSize, BORDERLESS_FRAME_
         // Keep is_in_editing_mode() behind the CanVeto() check: its BrimEars
         // branch calls update_model_object(), which must not run for
         // non-vetoable close events.
-        if (event.CanVeto() && m_plater->get_view3D_canvas3D()->get_gizmos_manager().is_in_editing_mode(true)) {
+        if (!wxGetApp().ai_headless() && event.CanVeto() && m_plater->get_view3D_canvas3D()->get_gizmos_manager().is_in_editing_mode(true)) {
             // prevents to open the save dirty project dialog
             event.Veto();
             BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << ": [MODAL-CLOSE] close vetoed, task still active (gizmo editing)";
@@ -600,7 +600,7 @@ DPIFrame(NULL, wxID_ANY, "", wxDefaultPosition, wxDefaultSize, BORDERLESS_FRAME_
 
         // BBS: close save project
         int result;
-        if (event.CanVeto() && ((result = m_plater->close_with_confirm(check)) == wxID_CANCEL)) {
+        if (!wxGetApp().ai_headless() && event.CanVeto() && ((result = m_plater->close_with_confirm(check)) == wxID_CANCEL)) {
             event.Veto();
             BOOST_LOG_TRIVIAL(info) << __FUNCTION__<< "cancelled by close_with_confirm selection";
             return;
@@ -1365,14 +1365,15 @@ void MainFrame::init_tabpanel() {
     m_monitor->SetBackgroundColour(*wxWHITE);
     m_tabpanel->AddPage(m_monitor, _L("Device"), std::string("tab_monitor_active"), std::string("tab_monitor_active"), false);
 
-    m_printer_view = new PrinterWebView(m_tabpanel);
-    Bind(EVT_LOAD_PRINTER_URL, [this](LoadPrinterViewEvent &evt) {
-        wxString url = evt.GetString();
-        wxString key = evt.GetAPIkey();
-        m_printer_view->load_url(url, key);
-    });
-
-    m_printer_view->Hide();
+    if (!wxGetApp().ai_headless()) {
+        m_printer_view = new PrinterWebView(m_tabpanel);
+        Bind(EVT_LOAD_PRINTER_URL, [this](LoadPrinterViewEvent &evt) {
+            wxString url = evt.GetString();
+            wxString key = evt.GetAPIkey();
+            m_printer_view->load_url(url, key);
+        });
+        m_printer_view->Hide();
+    }
 
     if (wxGetApp().is_enable_multi_machine()) {
         m_multi_machine = new MultiMachinePage(m_tabpanel, wxID_ANY, wxDefaultPosition, wxDefaultSize);
@@ -1463,7 +1464,7 @@ void MainFrame::show_device(bool bBBLPrinter) {
             m_monitor->Show(false);
             m_tabpanel->RemovePage(idx);
         }
-        if (m_printer_view == nullptr) {
+        if (m_printer_view == nullptr && !wxGetApp().ai_headless()) {
             m_printer_view = new PrinterWebView(m_tabpanel);
             Bind(EVT_LOAD_PRINTER_URL, [this](LoadPrinterViewEvent& evt) {
                 wxString url = evt.GetString();
@@ -1471,9 +1472,11 @@ void MainFrame::show_device(bool bBBLPrinter) {
                 m_printer_view->load_url(url, key);
             });
         }
-        m_printer_view->Show(false);
-        m_tabpanel->InsertPage(tpMonitor, m_printer_view, _L("Device"), std::string("tab_monitor_active"),
-                               std::string("tab_monitor_active"));
+        if (m_printer_view != nullptr) {
+            m_printer_view->Show(false);
+            m_tabpanel->InsertPage(tpMonitor, m_printer_view, _L("Device"), std::string("tab_monitor_active"),
+                                   std::string("tab_monitor_active"));
+        }
     }
 }
 
@@ -4171,7 +4174,7 @@ void MainFrame::reload_gateway_pages()
         m_webview->load_url(home_url);
 
     wxString device_url = gateway_service ? wxString::FromUTF8(gateway_service->web_url("device_control")) : wxString{};
-    if (!device_url.empty())
+    if (!device_url.empty() && !wxGetApp().ai_headless())
         load_printer_url(device_url);
 }
 

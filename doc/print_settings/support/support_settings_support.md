@@ -5,7 +5,7 @@ Support structures are used in 3D printing to provide stability to overhangs and
 - [Type](#type)
   - [Normal](#normal)
   - [Tree](#tree)
-    - [Support critical regions only](#support-critical-regions-only)
+  - [Support critical regions only](#support-critical-regions-only)
   - [Auto](#auto)
   - [Manual](#manual)
 - [Style](#style)
@@ -34,9 +34,9 @@ Normal support structures are generated in a grid pattern, providing a stable ba
 
 Tree-like support structures are designed to minimize material usage while still providing adequate support. They branch out from a central trunk, allowing for more efficient printing.
 
-#### Support critical regions only
+### Support critical regions only
 
-Only create support for critical regions including sharp tail, cantilever, etc.
+Only create support for critical regions including sharp tail, cantilever, etc. This applies to both `normal(auto)` and `tree(auto)`. Ordinary overhangs are left unsupported. Painted support enforcers are still honoured. When the option is off, support generation is unchanged.
 
 ### Auto
 
