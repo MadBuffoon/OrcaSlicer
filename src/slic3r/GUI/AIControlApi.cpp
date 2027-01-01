@@ -35,6 +35,7 @@
 #include "slic3r/Utils/Http.hpp"
 #include "slic3r/Utils/GatewayDevice.hpp"
 #include "slic3r/Utils/GatewayService.hpp"
+#include "slic3r/Utils/AIControlTrafficLog.hpp"
 #include "slic3r/Utils/GatewayProtocol.hpp"
 #include "slic3r/Utils/PrintHost.hpp"
 #include "common_func/common_func.hpp"
@@ -1593,6 +1594,7 @@ json start_device_page_connect(const std::string &wanted)
     };
     const std::string script =
         "window.postMessage(" + message.dump() + ", '*');";
+    ai_control_log_traffic("bridge", "out", message.dump());
     const bool sent = run_device_script(view, script);
     return ok_json({{"selected", device.id}, {"page_ready", true}, {"script_sent", sent}, {"connected", false}});
 }
@@ -2897,6 +2899,8 @@ json dispatch_on_main_impl(const std::string &method, const std::string &target,
         return ok_json({{"path", dest}, {"source", src}, {"plate", plate_idx}});
     }
 
+    if (method == "GET" && path == "/v1/debug/gateway_log")
+        return ai_control_traffic_log_json();
     if (method == "GET" && path == "/v1/devices")
         return list_devices_json();
     if (method == "GET" && path == "/v1/devices/connect_status")
@@ -3122,6 +3126,8 @@ struct AIControlApi::Impl
                 res = make_response(http::status::unauthorized, error_json("Missing or invalid X-AI-Control-Token header"));
             } else if (req.method() == http::verb::options) {
                 res = make_response(http::status::ok, ok_json());
+            } else if (req.method() == http::verb::get && path_only(std::string(req.target())) == "/v1/debug/gateway_log") {
+                res = make_response(http::status::ok, ai_control_traffic_log_json());
             } else {
                 const std::string method = std::string(req.method_string());
                 const std::string target = std::string(req.target());

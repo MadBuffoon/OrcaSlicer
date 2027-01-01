@@ -606,6 +606,8 @@ set(SLIC3R_GUI_SOURCES
     Utils/GatewayAccount.hpp
     Utils/GatewayService.cpp
     Utils/GatewayService.hpp
+    Utils/AIControlTrafficLog.cpp
+    Utils/AIControlTrafficLog.hpp
     Utils/HexFile.cpp
     Utils/HexFile.hpp
     Utils/Http.cpp

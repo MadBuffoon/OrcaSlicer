@@ -450,6 +450,12 @@ Returns estimated time, filament use per extruder, warnings/errors, and the G-co
 { "path": "C:\\prints\\cube.gcode", "plate": 0 }
 ```
 
+### `GET /v1/debug/gateway_log`
+
+Returns the last 100 wx-bridge and gateway messages. `channel` is `bridge` or `gateway`. `direction` is `in` for messages received by Orca and `out` for messages Orca sent. Use this after clicking a printer in the Device tab to see the exact connect traffic. This endpoint is read-only and does not wait on the GUI thread.
+
+The Device page is a Flutter web build. It talks to Orca by posting WCP JSON through the `wx` script-message bridge (`window.wx.postMessage` / `window.sendMessage`). Orca replies with `window.postMessage`. `selectDevice` is an internal Flutter method, so posting `{cmd:"selectDevice"}` does not select a printer. A real click is expected to show up as bridge traffic such as `sw_Connect`, and as gateway traffic if Orca's gateway client is involved. The page can also call the local gateway itself; those browser requests do not pass through Orca and will not appear in this log.
+
 ### `GET /v1/devices`
 
 Lists bound and known printers even before a connection is open. Each entry includes `name`, `id` / `sn`, and online state when the Snapmaker control service or the device manager knows it.
