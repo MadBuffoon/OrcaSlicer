@@ -12,6 +12,8 @@
 #include "WebPreprintDialog.hpp"
 #include "SSWCP.hpp"
 #include "MainFrame.hpp"
+#include "PrinterWebView.hpp"
+#include "Widgets/WebView.hpp"
 #include "GLCanvas3D.hpp"
 #include "GCodeViewer.hpp"
 #include "IMSlider.hpp"
@@ -1190,12 +1192,11 @@ bool json_flag(const json &object, std::initializer_list<const char *> keys)
     return false;
 }
 
-json gateway_device_list()
+json gateway_raw_devices()
 {
-    json devices = json::array();
     auto service = wxGetApp().gateway_service();
     if (!service)
-        return devices;
+        return json::array();
     const auto listed = service->request_sync("query.device.list", json::object(), std::chrono::milliseconds(4000));
     json source = listed.error ? json::object() : listed.value;
     if (!source.contains("devices")) {
@@ -1203,13 +1204,27 @@ json gateway_device_list()
         if (!current.error)
             source = current.value;
     }
-    const json *items = nullptr;
     if (source.contains("devices") && source["devices"].is_array())
-        items = &source["devices"];
-    else if (source.contains("result") && source["result"].is_object() && source["result"].contains("devices"))
-        items = &source["result"]["devices"];
-    if (items == nullptr)
+        return source["devices"];
+    if (source.contains("result") && source["result"].is_object() && source["result"].contains("devices") &&
+        source["result"]["devices"].is_array())
+        return source["result"]["devices"];
+    return json::array();
+}
+
+json gateway_device_list()
+{
+    json devices = json::array();
+    const json raw_devices = gateway_raw_devices();
+    const json *items = &raw_devices;
+    if (!items->is_array())
         return devices;
+    json source = json::object();
+    if (auto service = wxGetApp().gateway_service()) {
+        const auto current = service->request_sync("query.device.current", json::object(), std::chrono::milliseconds(3000));
+        if (!current.error)
+            source = current.value;
+    }
     const std::string current_sn = json_text(source, {"currentDeviceSn", "sn"});
     for (const auto &item : *items) {
         if (!item.is_object())
@@ -1445,6 +1460,92 @@ std::string normalize_connect_type(const std::string &type)
     throw ApiError(400, "type must be LAN or WAN");
 }
 
+json raw_gateway_device(const std::string &wanted)
+{
+    const json devices = gateway_raw_devices();
+    if (!devices.is_array())
+        return json::object();
+    for (const auto &item : devices) {
+        if (!item.is_object())
+            continue;
+        const std::string id = json_text(item, {"sn", "deviceSn", "device_sn", "id", "deviceId"});
+        const std::string name = json_text(item, {"name", "device_name", "deviceName", "nickname", "devName"});
+        if (id == wanted || name == wanted)
+            return item;
+    }
+    return json::object();
+}
+
+void copy_connect_field(json &params, const json &raw, const char *from, const char *to)
+{
+    if (!raw.is_object() || !raw.contains(from) || raw[from].is_null())
+        return;
+    if (raw[from].is_string() && raw[from].get<std::string>().empty())
+        return;
+    params[to] = raw[from];
+}
+
+json device_tab_connect_params(const std::string &wanted, const std::string &type_override)
+{
+    const GatewayDeviceRef device = find_gateway_device(wanted);
+    const json raw = raw_gateway_device(wanted);
+    std::string type = normalize_connect_type(type_override);
+    const std::string ip = !device.ip.empty() ? device.ip : json_text(raw, {"ip", "lanIp", "deviceIp"});
+    if (type.empty())
+        type = ip.empty() ? "WAN" : "LAN";
+
+    // Same credential map the Device-tab connect builds in DeviceModel::Dp
+    // (WAN) and the LAN endpoint builder: sn, link_mode, and the bind fields.
+    json params = {
+        {"sn", device.id},
+        {"id", device.id},
+        {"type", type},
+        {"link_mode", type == "LAN" ? "lan" : "wan"},
+    };
+    if (!device.name.empty()) {
+        params["name"] = device.name;
+        params["devName"] = device.name;
+    }
+    if (!ip.empty())
+        params["ip"] = ip;
+    copy_connect_field(params, raw, "authCode", "authCode");
+    copy_connect_field(params, raw, "userid", "userid");
+    copy_connect_field(params, raw, "userId", "userid");
+    copy_connect_field(params, raw, "code", "code");
+    copy_connect_field(params, raw, "accessCode", "accessCode");
+    copy_connect_field(params, raw, "clientId", "clientId");
+    copy_connect_field(params, raw, "productId", "productId");
+    copy_connect_field(params, raw, "port", "port");
+    copy_connect_field(params, raw, "ca", "ca");
+    copy_connect_field(params, raw, "cert", "cert");
+    copy_connect_field(params, raw, "key", "key");
+    copy_connect_field(params, raw, "pincode", "pincode");
+    copy_connect_field(params, raw, "devName", "devName");
+    return params;
+}
+
+void post_device_tab_connect(const json &params)
+{
+    MainFrame *frame = wxGetApp().mainframe;
+    if (frame == nullptr)
+        return;
+    frame->request_select_tab(MainFrame::tpMonitor);
+    if (frame->m_printer_view != nullptr && !frame->m_printer_view->is_u1_device_page())
+        frame->load_printer_url();
+
+    wxWebView *view = frame->m_printer_view != nullptr ? frame->m_printer_view->get_browser() : nullptr;
+    if (view == nullptr)
+        return;
+
+    // Device page posts WCP packets to C++ through window.wx.postMessage.
+    // PrinterWebView::OnScriptMessage hands that packet to SSWCP::handle_web_message.
+    json packet = {
+        {"header", {{"seqid", "ai-device-connect"}}},
+        {"payload", {{"cmd", "sw_Connect"}, {"event_id", nullptr}, {"params", params}, {"metadata", nullptr}}},
+    };
+    SSWCP::handle_web_message(packet.dump(), view);
+}
+
 json connect_gateway_device(const std::string &wanted, int timeout_sec, const std::string &type_override = {})
 {
     const GatewayDeviceRef device = find_gateway_device(wanted);
@@ -1455,26 +1556,14 @@ json connect_gateway_device(const std::string &wanted, int timeout_sec, const st
     if (!service)
         throw ApiError(503, "The Snapmaker control service is not running");
 
-    if (wxGetApp().mainframe != nullptr)
-        wxGetApp().mainframe->request_select_tab(MainFrame::tpMonitor);
+    const json params = device_tab_connect_params(wanted, type_override);
+    post_device_tab_connect(params);
 
     const auto current = service->request_sync("query.device.current", json::object(), std::chrono::milliseconds(3000));
     const std::string current_sn = current.error ? std::string{} : json_text(current.value, {"sn", "deviceSn", "serial_number"});
     if (!(wxGetApp().gateway_device_connected() && current_sn == id)) {
-        // Device-tab connect uses link_mode lan/wan plus sn, and ip when the
-        // printer is on the LAN. The gateway RPC also requires type LAN|WAN.
-        std::string type = normalize_connect_type(type_override);
-        if (type.empty())
-            type = device.ip.empty() ? "WAN" : "LAN";
-        json params = {
-            {"sn", id},
-            {"type", type},
-            {"link_mode", type == "LAN" ? "lan" : "wan"},
-        };
-        if (!device.ip.empty())
-            params["ip"] = device.ip;
-        if (!device.name.empty())
-            params["name"] = device.name;
+        // C++ sw_Connect is currently empty, so the gateway still has to be
+        // asked with the same fields the Device-tab connect map carries.
         const auto connected = service->request_sync("action.device.connect", params, std::chrono::milliseconds(8000));
         if (connected.error)
             throw ApiError(502, "Could not connect the printer: " + connected.error.message);
@@ -1538,6 +1627,7 @@ std::string camera_frame_url()
 
 bool download_camera_frame(std::string &jpeg, std::string &error)
 {
+    try {
     const std::string url = camera_frame_url();
     if (url.empty()) {
         error = "The printer camera address is not available";
@@ -1562,6 +1652,10 @@ bool download_camera_frame(std::string &jpeg, std::string &error)
     if (error.empty())
         error = "Camera frame was not a JPEG (HTTP " + std::to_string(status) + ")";
     return false;
+    } catch (const std::exception &e) {
+        error = e.what();
+        return false;
+    }
 }
 
 json set_camera_power(bool on)
@@ -1586,11 +1680,21 @@ json set_camera_power(bool on)
 
 json camera_state_json()
 {
-    std::string jpeg, error;
-    const bool frame_ok = wxGetApp().gateway_device_connected() && download_camera_frame(jpeg, error);
-    if (frame_ok)
-        g_camera_on = true;
-    return ok_json({{"on", g_camera_on || frame_ok}, {"connected", wxGetApp().gateway_device_connected()}});
+    try {
+        const bool connected = wxGetApp().gateway_device_connected();
+        if (!connected)
+            return ok_json({{"on", false}, {"connected", false}});
+        std::string jpeg, error;
+        const bool frame_ok = download_camera_frame(jpeg, error);
+        if (frame_ok)
+            g_camera_on = true;
+        json out = ok_json({{"on", g_camera_on || frame_ok}, {"connected", true}});
+        if (!frame_ok && !g_camera_on && !error.empty())
+            out["camera_error"] = error;
+        return out;
+    } catch (const std::exception &e) {
+        return ok_json({{"on", false}, {"connected", false}, {"error", e.what()}});
+    }
 }
 
 std::string camera_timestamp()
