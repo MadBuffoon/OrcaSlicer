@@ -781,7 +781,7 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig *config, co
     // tree support use max_bridge_length instead of bridge_no_support
     toggle_line("max_bridge_length", support_is_tree);
     toggle_line("bridge_no_support", !support_is_tree);
-    toggle_line("support_critical_regions_only", is_auto(support_type) && support_is_tree);
+    toggle_line("support_critical_regions_only", is_auto(support_type));
 
     for (auto el : { "support_interface_filament",
         "support_interface_loop_pattern", "support_bottom_interface_spacing" })
