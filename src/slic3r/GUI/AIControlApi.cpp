@@ -17,6 +17,7 @@
 #include "IMSlider.hpp"
 #include "GUI_Utils.hpp"
 #include "UnsavedChangesDialog.hpp"
+#include "GUI_ObjectList.hpp"
 #include "Widgets/Button.hpp"
 #include "Widgets/CheckBox.hpp"
 
@@ -24,6 +25,9 @@
 #include "libslic3r/PresetBundle.hpp"
 #include "libslic3r/PrintConfig.hpp"
 #include "libslic3r/Model.hpp"
+#include "libslic3r/TriangleMesh.hpp"
+#include "libslic3r/TriangleSelector.hpp"
+#include "libslic3r/Format/STL.hpp"
 #include "libslic3r/Format/bbs_3mf.hpp"
 #include "libslic3r/Utils.hpp"
 #include "slic3r/Utils/Http.hpp"
@@ -54,6 +58,7 @@
 #include <wx/glcanvas.h>
 #include <wx/dialog.h>
 #include <wx/button.h>
+#include <wx/event.h>
 #include <wx/checkbox.h>
 #include <wx/stattext.h>
 #include <wx/timer.h>
@@ -488,8 +493,8 @@ std::string ineffective_setting_warning(const std::string &key, const DynamicPri
     const bool support_is_tree = config.has("enable_support") && config.opt_bool("enable_support") && is_tree(support_type);
 
     if (key == "support_critical_regions_only") {
-        if (!(is_auto(support_type) && support_is_tree))
-            return "support_critical_regions_only only applies to tree(auto) supports";
+        if (!have_support || !is_auto(support_type))
+            return "support_critical_regions_only only applies to normal(auto) and tree(auto) supports";
         return {};
     }
     if (key == "support_threshold_angle" || key == "support_threshold_overlap") {
@@ -596,7 +601,6 @@ json apply_print_config_changes(const json &changes, bool allow_any_known_key, b
         tab->reload_config();
         tab->update_dirty();
         tab->update();
-        tab->update_frequently_changed_parameters();
     } else {
         bundle->prints.get_edited_preset().config.apply(cfg);
         bundle->prints.update_dirty();
@@ -783,6 +787,215 @@ json handle_set_extruder(int obj_id, const json &body, int part_index)
     plater->changed_object(obj_id);
     plater->object_list_changed();
     return ok_json({{"object", serialize_object(plater, obj_id)}});
+}
+
+Vec3d read_vec3(const json &value, const char *what)
+{
+    if (!value.is_object())
+        throw ApiError(400, std::string(what) + " must be an object with x, y, and z");
+    return Vec3d(value.value("x", 0.0), value.value("y", 0.0), value.value("z", 0.0));
+}
+
+ModelVolumeType volume_type_from_api(const std::string &type)
+{
+    if (type == "support_blocker")
+        return ModelVolumeType::SUPPORT_BLOCKER;
+    if (type == "support_enforcer")
+        return ModelVolumeType::SUPPORT_ENFORCER;
+    if (type == "negative")
+        return ModelVolumeType::NEGATIVE_VOLUME;
+    if (type == "modifier")
+        return ModelVolumeType::PARAMETER_MODIFIER;
+    throw ApiError(400, "type must be support_blocker, support_enforcer, negative, or modifier");
+}
+
+void refresh_volumes_ui(Plater *plater, int obj_id)
+{
+    if (ObjectList *list = wxGetApp().obj_list()) {
+        list->reload_all_plates();
+        list->notify_instance_updated(obj_id);
+    }
+    plater->changed_object(obj_id);
+    plater->object_list_changed();
+}
+
+json volume_bbox_json(const ModelObject *object, const ModelVolume *volume)
+{
+    const Transform3d world = (object->instances.empty() ? Transform3d::Identity() : object->instances.front()->get_matrix())
+        * volume->get_matrix();
+    const BoundingBoxf3 box = volume->mesh().bounding_box().transformed(world);
+    return json{{"min", vec3_json(box.min)}, {"max", vec3_json(box.max)}};
+}
+
+json serialize_volume(const ModelObject *object, int index)
+{
+    const ModelVolume *volume = object->volumes[static_cast<size_t>(index)];
+    return {
+        {"index", index},
+        {"name", volume->name},
+        {"type", ModelVolume::type_to_string(volume->type())},
+        {"bbox", volume_bbox_json(object, volume)},
+    };
+}
+
+json handle_list_volumes(int obj_id)
+{
+    Plater *plater = require_plater();
+    ModelObject *object = require_object(plater, obj_id);
+    json volumes = json::array();
+    for (size_t i = 0; i < object->volumes.size(); ++i)
+        volumes.push_back(serialize_volume(object, static_cast<int>(i)));
+    return ok_json({{"object_id", obj_id}, {"volumes", volumes}});
+}
+
+void place_volume_center(ModelObject *object, ModelVolume *volume, const Vec3d &center_mm, const Vec3d &rotate_deg)
+{
+    if (object->instances.empty())
+        throw ApiError(409, "The object has no instance to place the volume against");
+    volume->set_rotation(Vec3d(rotate_deg.x() * kPi / 180.0, rotate_deg.y() * kPi / 180.0, rotate_deg.z() * kPi / 180.0));
+    const Vec3d local = object->instances.front()->get_matrix().inverse() * center_mm;
+    volume->set_offset(local);
+}
+
+json handle_add_volume(int obj_id, const json &body)
+{
+    if (!body.contains("type") || !body["type"].is_string())
+        throw ApiError(400, "Need string field 'type'");
+    const ModelVolumeType type = volume_type_from_api(body["type"].get<std::string>());
+
+    Plater *plater = require_plater();
+    ModelObject *object = require_object(plater, obj_id);
+    if (object->instances.empty())
+        throw ApiError(409, "The object has no instance");
+
+    TriangleMesh mesh;
+    std::string default_name;
+    const bool from_stl = body.contains("stl_path");
+    if (from_stl) {
+        if (!body["stl_path"].is_string() || body["stl_path"].get<std::string>().empty())
+            throw ApiError(400, "stl_path must be a non-empty string");
+        const std::string path = body["stl_path"].get<std::string>();
+        if (!boost::filesystem::exists(path))
+            throw ApiError(404, "STL file not found: " + path);
+        Model loaded;
+        if (!load_stl(path.c_str(), &loaded) || loaded.objects.empty() || loaded.objects.front()->volumes.empty())
+            throw ApiError(400, "Could not load STL: " + path);
+        mesh = loaded.objects.front()->volumes.front()->mesh();
+        default_name = boost::filesystem::path(path).filename().string();
+    } else {
+        if (!body.contains("shape") || !body["shape"].is_string())
+            throw ApiError(400, "Need shape box, cylinder, or sphere, or stl_path");
+        if (!body.contains("center_mm") || !body.contains("size_mm"))
+            throw ApiError(400, "Primitive volumes need center_mm and size_mm");
+        const std::string shape = body["shape"].get<std::string>();
+        const Vec3d size = read_vec3(body["size_mm"], "size_mm");
+        if (size.x() <= 0.0 || size.y() <= 0.0 || size.z() <= 0.0)
+            throw ApiError(400, "size_mm values must be greater than 0");
+        if (shape == "box")
+            mesh = make_cube(size.x(), size.y(), size.z());
+        else if (shape == "cylinder")
+            mesh = make_cylinder(0.5 * size.x(), size.z());
+        else if (shape == "sphere")
+            mesh = make_sphere(0.5 * size.x(), kPi / 90.0);
+        else
+            throw ApiError(400, "shape must be box, cylinder, or sphere");
+        default_name = std::string("Generic-") + shape;
+    }
+
+    Vec3d rotate_deg = Vec3d::Zero();
+    if (body.contains("rotate_deg"))
+        rotate_deg = read_vec3(body["rotate_deg"], "rotate_deg");
+
+    plater->take_snapshot("AI control: add volume");
+    ModelVolume *volume = object->add_volume(std::move(mesh), type);
+    volume->name = body.value("name", default_name);
+    volume->config.set_key_value("extruder", new ConfigOptionInt(0));
+    if (!from_stl)
+        volume->source.is_from_builtin_objects = true;
+    else
+        volume->source.input_file = body["stl_path"].get<std::string>();
+
+    if (body.contains("center_mm")) {
+        place_volume_center(object, volume, read_vec3(body["center_mm"], "center_mm"), rotate_deg);
+    } else {
+        if (!from_stl)
+            throw ApiError(400, "Primitive volumes need center_mm");
+        volume->set_rotation(Vec3d(rotate_deg.x() * kPi / 180.0, rotate_deg.y() * kPi / 180.0, rotate_deg.z() * kPi / 180.0));
+        if (!object->volumes.empty())
+            volume->set_offset(volume->source.mesh_offset - object->volumes.front()->source.mesh_offset);
+    }
+
+    const int index = static_cast<int>(object->volumes.size()) - 1;
+    refresh_volumes_ui(plater, obj_id);
+    return ok_json({{"object_id", obj_id}, {"volume", serialize_volume(object, index)}});
+}
+
+json handle_delete_volume(int obj_id, int index)
+{
+    Plater *plater = require_plater();
+    ModelObject *object = require_object(plater, obj_id);
+    if (index < 0 || index >= static_cast<int>(object->volumes.size()))
+        throw ApiError(404, "Volume index is out of range");
+    if (object->volumes[static_cast<size_t>(index)]->is_model_part())
+        throw ApiError(400, "Only non-model volumes can be deleted");
+
+    plater->take_snapshot("AI control: delete volume");
+    object->delete_volume(static_cast<size_t>(index));
+    refresh_volumes_ui(plater, obj_id);
+    return handle_list_volumes(obj_id);
+}
+
+json handle_support_paint(int obj_id, const json &body)
+{
+    if (!body.contains("mode") || !body["mode"].is_string())
+        throw ApiError(400, "Need mode block or enforce");
+    const std::string mode = body["mode"].get<std::string>();
+    EnforcerBlockerType state = EnforcerBlockerType::NONE;
+    if (mode == "block")
+        state = EnforcerBlockerType::BLOCKER;
+    else if (mode == "enforce")
+        state = EnforcerBlockerType::ENFORCER;
+    else
+        throw ApiError(400, "mode must be block or enforce");
+    if (!body.contains("box_mm") || !body["box_mm"].is_object() ||
+        !body["box_mm"].contains("min") || !body["box_mm"].contains("max"))
+        throw ApiError(400, "Need box_mm with min and max");
+    const Vec3d box_min = read_vec3(body["box_mm"]["min"], "box_mm.min");
+    const Vec3d box_max = read_vec3(body["box_mm"]["max"], "box_mm.max");
+    if (box_min.x() > box_max.x() || box_min.y() > box_max.y() || box_min.z() > box_max.z())
+        throw ApiError(400, "box_mm min must not be greater than max");
+
+    Plater *plater = require_plater();
+    ModelObject *object = require_object(plater, obj_id);
+    if (object->instances.empty())
+        throw ApiError(409, "The object has no instance");
+
+    plater->take_snapshot("AI control: support paint");
+    int painted = 0;
+    const Transform3d instance = object->instances.front()->get_matrix();
+    for (ModelVolume *volume : object->volumes) {
+        if (!volume->is_model_part())
+            continue;
+        TriangleSelector selector(volume->mesh());
+        selector.deserialize(volume->supported_facets.get_data(), false);
+        const Transform3d world = instance * volume->get_matrix();
+        const indexed_triangle_set &its = volume->mesh().its;
+        for (int facet = 0; facet < static_cast<int>(its.indices.size()); ++facet) {
+            const auto &tri = its.indices[static_cast<size_t>(facet)];
+            const Vec3d centroid = (its.vertices[tri[0]].cast<double>() + its.vertices[tri[1]].cast<double>() + its.vertices[tri[2]].cast<double>()) / 3.0;
+            const Vec3d point = world * centroid;
+            if (point.x() < box_min.x() || point.x() > box_max.x() ||
+                point.y() < box_min.y() || point.y() > box_max.y() ||
+                point.z() < box_min.z() || point.z() > box_max.z())
+                continue;
+            selector.set_facet(facet, state);
+            ++painted;
+        }
+        volume->supported_facets.set(selector);
+    }
+
+    refresh_volumes_ui(plater, obj_id);
+    return ok_json({{"object_id", obj_id}, {"painted_facets", painted}, {"mode", mode}});
 }
 
 json handle_transform(int obj_id, const json &body)
@@ -1726,13 +1939,11 @@ json respond_dialog_json(const std::string &id, const json &body)
     wxWindow *found = find_dialog_button(target, button);
     if (found == nullptr)
         throw ApiError(404, "No button labelled: " + button);
-    if (auto *custom = dynamic_cast<Button *>(found)) {
-        custom->sendButtonEvent();
-    } else {
-        wxCommandEvent event(wxEVT_BUTTON, found->GetId());
-        event.SetEventObject(found);
-        found->GetEventHandler()->ProcessEvent(event);
-    }
+    // Button::sendButtonEvent() is private. Post the same click event the
+    // control emits, using the public wxWidgets event path.
+    wxCommandEvent event(wxEVT_COMMAND_BUTTON_CLICKED, found->GetId());
+    event.SetEventObject(found);
+    found->ProcessWindowEvent(event);
     refresh_dialog_snapshot();
     return ok_json({{"clicked", button}, {"id", id}});
 }
@@ -1851,6 +2062,14 @@ json dispatch_on_main(const std::string &method, const std::string &target, cons
         return handle_set_extruder(parse_int_part(parts[2], "object id"), payload, parse_int_part(parts[4], "part index"));
     if (parts.size() == 4 && parts[1] == "objects" && parts[3] == "transform" && method == "POST")
         return handle_transform(parse_int_part(parts[2], "object id"), payload);
+    if (parts.size() == 4 && parts[1] == "objects" && parts[3] == "volumes" && method == "GET")
+        return handle_list_volumes(parse_int_part(parts[2], "object id"));
+    if (parts.size() == 4 && parts[1] == "objects" && parts[3] == "volumes" && method == "POST")
+        return handle_add_volume(parse_int_part(parts[2], "object id"), payload);
+    if (parts.size() == 5 && parts[1] == "objects" && parts[3] == "volumes" && method == "DELETE")
+        return handle_delete_volume(parse_int_part(parts[2], "object id"), parse_int_part(parts[4], "volume index"));
+    if (parts.size() == 4 && parts[1] == "objects" && parts[3] == "support_paint" && method == "POST")
+        return handle_support_paint(parse_int_part(parts[2], "object id"), payload);
 
     if (method == "POST" && path == "/v1/arrange") {
         Plater *plater = require_plater();

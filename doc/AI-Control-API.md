@@ -204,6 +204,74 @@ Rotate in degrees. Default is relative. Set `"absolute_rotation": true` to repla
 { "rotate_deg": { "z": 90 } }
 ```
 
+### `GET /v1/objects/{id}/volumes`
+
+Lists every volume on the object, including model parts. `bbox` is in the same coordinates as the object `position`.
+
+```json
+{
+  "ok": true,
+  "object_id": 0,
+  "volumes": [
+    {
+      "index": 0,
+      "name": "cube.stl",
+      "type": "normal_part",
+      "bbox": { "min": { "x": 118, "y": 118, "z": 0 }, "max": { "x": 138, "y": 138, "z": 20 } }
+    }
+  ]
+}
+```
+
+### `POST /v1/objects/{id}/volumes`
+
+Adds a modifier the same way as right-click **Add support blocker**: the object list and 3D view refresh, and the slice is invalidated.
+
+`type` is `support_blocker`, `support_enforcer`, `negative`, or `modifier`.
+
+Primitive:
+
+```json
+{
+  "type": "support_blocker",
+  "shape": "box",
+  "center_mm": { "x": 128, "y": 128, "z": 10 },
+  "size_mm": { "x": 12, "y": 12, "z": 8 },
+  "rotate_deg": { "z": 0 },
+  "name": "left blocker"
+}
+```
+
+`shape` is `box`, `cylinder`, or `sphere`. For a box, `size_mm` is the full width, depth, and height. For a cylinder, `size_mm.x` is the diameter and `size_mm.z` is the height. For a sphere, `size_mm.x` is the diameter. `center_mm` uses the same coordinates as the object `position`. `rotate_deg` and `name` are optional.
+
+Mesh:
+
+```json
+{ "type": "support_enforcer", "stl_path": "C:\\models\\enforcer.stl" }
+```
+
+If `center_mm` is omitted for an STL, the mesh keeps the same relative placement the slicer uses when loading a modifier. If `center_mm` is present, the mesh is centred on that point.
+
+### `DELETE /v1/objects/{id}/volumes/{index}`
+
+Removes a non-model volume. Model parts are rejected.
+
+### `POST /v1/objects/{id}/support_paint`
+
+Paints support blocking or enforcement on model-part facets whose centres lie inside `box_mm`.
+
+```json
+{
+  "mode": "block",
+  "box_mm": {
+    "min": { "x": 120, "y": 120, "z": 0 },
+    "max": { "x": 130, "y": 130, "z": 5 }
+  }
+}
+```
+
+`mode` is `block` or `enforce`.
+
 ### `POST /v1/arrange`
 
 Starts auto-arrange for the current plate.
@@ -304,7 +372,7 @@ Reads support settings such as `enable_support`, `support_type`, `support_thresh
 }
 ```
 
-Setting changes go through the Process tab: the edited preset is marked modified, and the Process widgets refresh so the on-screen controls match. If a key has no effect under the current settings, the response still succeeds and includes a `warnings` list. For example, `support_critical_regions_only` only applies to `tree(auto)` supports.
+Setting changes go through the Process tab: the edited preset is marked modified, and the Process widgets refresh so the on-screen controls match. If a key has no effect under the current settings, the response still succeeds and includes a `warnings` list. For example, `support_critical_regions_only` applies to `normal(auto)` and `tree(auto)` supports. When it is on, support is kept only for cantilevers, sharp tails, fully floating islands, and painted enforcers.
 
 ### `GET /v1/settings`
 
