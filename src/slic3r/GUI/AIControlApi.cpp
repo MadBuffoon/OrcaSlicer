@@ -1524,69 +1524,106 @@ json device_tab_connect_params(const std::string &wanted, const std::string &typ
     return params;
 }
 
-void post_device_tab_connect(const json &params)
+wxWebView *device_browser()
 {
     MainFrame *frame = wxGetApp().mainframe;
-    if (frame == nullptr)
-        return;
-    frame->request_select_tab(MainFrame::tpMonitor);
-    if (frame->m_printer_view != nullptr && !frame->m_printer_view->is_u1_device_page())
-        frame->load_printer_url();
+    if (frame == nullptr || frame->m_printer_view == nullptr)
+        return nullptr;
+    return frame->m_printer_view->get_browser();
+}
 
-    wxWebView *view = frame->m_printer_view != nullptr ? frame->m_printer_view->get_browser() : nullptr;
+bool device_page_ready(wxWebView *view)
+{
     if (view == nullptr)
-        return;
+        return false;
+    wxString url;
+    try {
+        url = view->GetCurrentURL();
+    } catch (...) {
+        return false;
+    }
+    if (url.IsEmpty() || url == "about:blank")
+        return false;
+    return url.Find("device_control") != wxNOT_FOUND || url.Find("flutter_web") != wxNOT_FOUND;
+}
 
-    // Device page posts WCP packets to C++ through window.wx.postMessage.
-    // PrinterWebView::OnScriptMessage hands that packet to SSWCP::handle_web_message.
-    json packet = {
-        {"header", {{"seqid", "ai-device-connect"}}},
-        {"payload", {{"cmd", "sw_Connect"}, {"event_id", nullptr}, {"params", params}, {"metadata", nullptr}}},
+bool run_device_script(wxWebView *view, const std::string &script)
+{
+    if (view == nullptr || !device_page_ready(view))
+        return false;
+    try {
+        return WebView::RunScript(view, wxString::FromUTF8(script));
+    } catch (...) {
+        return false;
+    }
+}
+
+json start_device_page_connect(const std::string &wanted)
+{
+    const GatewayDeviceRef device = find_gateway_device(wanted);
+    if (device.id.empty())
+        throw ApiError(400, "Need a device name or id");
+    if (!wxGetApp().gateway_service())
+        throw ApiError(503, "The Snapmaker control service is not running");
+
+    MainFrame *frame = wxGetApp().mainframe;
+    if (frame == nullptr)
+        throw ApiError(503, "The main window is not available");
+    frame->request_select_tab(MainFrame::tpMonitor);
+    if (frame->m_printer_view == nullptr)
+        throw ApiError(503, "The Device view is not available");
+
+    wxWebView *view = frame->m_printer_view->get_browser();
+    if (view == nullptr)
+        throw ApiError(503, "The Device web view is not available");
+
+    if (!device_page_ready(view)) {
+        frame->load_printer_url();
+        return ok_json({{"selected", device.id}, {"page_ready", false}, {"connected", false}});
+    }
+
+    // The Device page is a Flutter app. A host click is a Flutter gesture, so
+    // ask the page to select this printer by posting the same kind of window
+    // message the page already listens for, including the printer serial.
+    json message = {
+        {"cmd", "selectDevice"},
+        {"sn", device.id},
+        {"id", device.id},
+        {"name", device.name},
     };
-    SSWCP::handle_web_message(packet.dump(), view);
+    const std::string script =
+        "window.postMessage(" + message.dump() + ", '*');";
+    const bool sent = run_device_script(view, script);
+    return ok_json({{"selected", device.id}, {"page_ready", true}, {"script_sent", sent}, {"connected", false}});
+}
+
+json device_connect_status(const std::string &wanted)
+{
+    const std::string id = find_gateway_device(wanted).id;
+    bool connected = false;
+    try {
+        connected = wxGetApp().gateway_device_connected();
+    } catch (...) {
+        connected = false;
+    }
+    std::string current_sn;
+    if (auto service = wxGetApp().gateway_service()) {
+        try {
+            const auto current = service->request_sync("query.device.current", json::object(), std::chrono::milliseconds(1500));
+            if (!current.error)
+                current_sn = json_text(current.value, {"sn", "deviceSn", "serial_number"});
+        } catch (...) {
+        }
+    }
+    const bool matched = connected && (current_sn.empty() || current_sn == id);
+    return ok_json({{"selected", id}, {"connected", matched}, {"current", current_sn}});
 }
 
 json connect_gateway_device(const std::string &wanted, int timeout_sec, const std::string &type_override = {})
 {
-    const GatewayDeviceRef device = find_gateway_device(wanted);
-    const std::string id = device.id;
-    if (id.empty())
-        throw ApiError(400, "Need a device name or id");
-    auto service = wxGetApp().gateway_service();
-    if (!service)
-        throw ApiError(503, "The Snapmaker control service is not running");
-
-    const json params = device_tab_connect_params(wanted, type_override);
-    post_device_tab_connect(params);
-
-    const auto current = service->request_sync("query.device.current", json::object(), std::chrono::milliseconds(3000));
-    const std::string current_sn = current.error ? std::string{} : json_text(current.value, {"sn", "deviceSn", "serial_number"});
-    if (!(wxGetApp().gateway_device_connected() && current_sn == id)) {
-        // C++ sw_Connect is currently empty, so the gateway still has to be
-        // asked with the same fields the Device-tab connect map carries.
-        const auto connected = service->request_sync("action.device.connect", params, std::chrono::milliseconds(8000));
-        if (connected.error)
-            throw ApiError(502, "Could not connect the printer: " + connected.error.message);
-    }
-
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(std::max(1, timeout_sec));
-    while (std::chrono::steady_clock::now() < deadline) {
-        const json data = gateway_snapshot_data();
-        const json *connection = object_child(data, "connection");
-        const std::string snap_sn = json_text(data, {"sn"});
-        const bool live = wxGetApp().gateway_device_connected() ||
-            (connection != nullptr && json_flag(*connection, {"connected"}));
-        if (live && (snap_sn.empty() || snap_sn == id)) {
-            json result = list_devices_json();
-            result["selected"] = id;
-            result["connected"] = true;
-            return result;
-        }
-        if (wxTheApp != nullptr)
-            wxTheApp->Yield();
-        std::this_thread::sleep_for(std::chrono::milliseconds(300));
-    }
-    throw ApiError(504, "Timed out waiting for the printer connection");
+    (void) timeout_sec;
+    (void) type_override;
+    return start_device_page_connect(wanted);
 }
 
 json handle_device_select(const json &body)
@@ -1680,21 +1717,13 @@ json set_camera_power(bool on)
 
 json camera_state_json()
 {
+    bool connected = false;
     try {
-        const bool connected = wxGetApp().gateway_device_connected();
-        if (!connected)
-            return ok_json({{"on", false}, {"connected", false}});
-        std::string jpeg, error;
-        const bool frame_ok = download_camera_frame(jpeg, error);
-        if (frame_ok)
-            g_camera_on = true;
-        json out = ok_json({{"on", g_camera_on || frame_ok}, {"connected", true}});
-        if (!frame_ok && !g_camera_on && !error.empty())
-            out["camera_error"] = error;
-        return out;
-    } catch (const std::exception &e) {
-        return ok_json({{"on", false}, {"connected", false}, {"error", e.what()}});
+        connected = wxGetApp().gateway_device_connected();
+    } catch (...) {
+        connected = false;
     }
+    return ok_json({{"on", connected && g_camera_on}, {"connected", connected}});
 }
 
 std::string camera_timestamp()
@@ -1720,7 +1749,9 @@ json capture_camera_snapshot(const std::string &device_id)
             : Gateway::GatewayService::ApiResult{};
         const std::string current_sn = current.error ? std::string{} : json_text(current.value, {"sn", "deviceSn", "serial_number"});
         if (!wxGetApp().gateway_device_connected() || (!current_sn.empty() && current_sn != device_id && resolve_gateway_device(device_id) != current_sn))
-            connect_gateway_device(device_id, 20);
+            start_device_page_connect(device_id);
+        if (!wxGetApp().gateway_device_connected())
+            throw ApiError(409, "No printer is connected. Select a device first.");
     } else if (!wxGetApp().gateway_device_connected()) {
         throw ApiError(409, "No printer is connected. Select a device first.");
     }
@@ -1740,8 +1771,6 @@ json capture_camera_snapshot(const std::string &device_id)
             got = true;
             break;
         }
-        if (wxTheApp != nullptr)
-            wxTheApp->Yield();
         std::this_thread::sleep_for(std::chrono::milliseconds(400));
     }
 
@@ -1941,17 +1970,14 @@ json handle_print_status(const std::string &device_id, bool auto_connect, bool w
             const json devices = gateway_device_list();
             if (devices.size() == 1)
                 wanted = devices.front().value("id", std::string{});
-            else {
-                auto service = wxGetApp().gateway_service();
-                if (service) {
-                    const auto current = service->request_sync("query.device.current", json::object(), std::chrono::milliseconds(3000));
-                    if (!current.error)
-                        wanted = json_text(current.value, {"sn", "deviceSn", "serial_number"});
-                }
+            else if (auto service = wxGetApp().gateway_service()) {
+                const auto current = service->request_sync("query.device.current", json::object(), std::chrono::milliseconds(3000));
+                if (!current.error)
+                    wanted = json_text(current.value, {"sn", "deviceSn", "serial_number"});
             }
         }
         if (!wanted.empty())
-            connect_gateway_device(wanted, 20);
+            start_device_page_connect(wanted);
     }
 
     json out = list_devices_json();
@@ -2644,6 +2670,19 @@ void save_unsaved_for_open(Plater *plater)
 
 json dispatch_on_main(const std::string &method, const std::string &target, const std::string &body)
 {
+    try {
+        return dispatch_on_main_impl(method, target, body);
+    } catch (const ApiError &) {
+        throw;
+    } catch (const std::exception &e) {
+        throw ApiError(500, e.what());
+    } catch (...) {
+        throw ApiError(500, "Unknown error in the slicer API handler");
+    }
+}
+
+json dispatch_on_main_impl(const std::string &method, const std::string &target, const std::string &body)
+{
     const std::string path = path_only(target);
     const auto parts = split_path(path);
     const json payload = (method == "POST" || method == "PUT" || method == "PATCH") ? parse_body(body) : json::object();
@@ -2858,12 +2897,18 @@ json dispatch_on_main(const std::string &method, const std::string &target, cons
 
     if (method == "GET" && path == "/v1/devices")
         return list_devices_json();
-    if (method == "POST" && path == "/v1/devices/select")
+    if (method == "GET" && path == "/v1/devices/connect_status")
+        return device_connect_status(query_value(target, "id"));
+    if (method == "POST" && path == "/v1/devices/select") {
+        if (payload.value("start_only", false))
+            return start_device_page_connect(payload.value("id", std::string{}));
         return handle_device_select(payload);
-    if (method == "POST" && parts.size() == 4 && parts[1] == "devices" && parts[3] == "connect")
+    }
+    if (method == "POST" && parts.size() == 4 && parts[1] == "devices" && parts[3] == "connect") {
         if (payload.contains("type") && !payload["type"].is_string())
             throw ApiError(400, "type must be LAN or WAN");
         return connect_gateway_device(parts[2], payload.value("timeout_sec", 20), payload.value("type", std::string{}));
+    }
     if (method == "GET" && path == "/v1/camera")
         return camera_state_json();
     if (method == "POST" && path == "/v1/camera") {
@@ -2950,6 +2995,25 @@ bool wait_until_slice_idle(int timeout_sec)
         std::this_thread::sleep_for(std::chrono::milliseconds(400));
     }
     return false;
+}
+
+json finish_device_connect(const std::string &wanted, int timeout_sec, json started)
+{
+    if (started.value("connected", false))
+        return started;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(std::max(1, timeout_sec));
+    while (std::chrono::steady_clock::now() < deadline) {
+        started = run_on_main_thread("POST", "/v1/devices/select", json{{"id", wanted}, {"start_only", true}}.dump());
+        json status = run_on_main_thread("GET", "/v1/devices/connect_status?id=" + Http::url_encode(wanted), "");
+        if (status.value("connected", false)) {
+            json result = run_on_main_thread("GET", "/v1/devices", "");
+            result["selected"] = status.value("selected", wanted);
+            result["connected"] = true;
+            return result;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(400));
+    }
+    throw ApiError(504, "Timed out waiting for the Device page to connect the printer");
 }
 
 json finish_slice_request(const json &payload, json started)
@@ -3067,10 +3131,51 @@ struct AIControlApi::Impl
                         result = list_dialogs_json_from_snapshot();
                     }
                 } else {
+                    const std::string snap_path = path_only(target);
+                    const bool snapshot_call =
+                        (method == "POST" && snap_path == "/v1/camera/snapshot") ||
+                        (method == "GET" && snap_path.find("/camera/snapshot") != std::string::npos) ||
+                        (method == "GET" && snap_path == "/v1/print/status" &&
+                         (query_value(target, "snapshot") == "1" || query_value(target, "snapshot") == "true"));
+                    if (snapshot_call && !run_on_main_thread("GET", "/v1/camera", "").value("connected", false)) {
+                        json devices = run_on_main_thread("GET", "/v1/devices", "");
+                        std::string wanted = query_value(target, "device_id");
+                        if (wanted.empty() && devices.contains("devices") && devices["devices"].is_array() && devices["devices"].size() == 1)
+                            wanted = devices["devices"].front().value("id", std::string{});
+                        if (wanted.empty()) {
+                            const auto parts = split_path(snap_path);
+                            if (parts.size() >= 3 && parts[1] == "devices")
+                                wanted = parts[2];
+                        }
+                        if (!wanted.empty())
+                            finish_device_connect(wanted, 20, json::object());
+                    }
                     result = run_on_main_thread(method, target, req.body());
                 }
                 if (method == "POST" && path_only(target) == "/v1/slice")
                     result = finish_slice_request(parse_body(req.body()), result);
+                if ((method == "POST" && path_only(target) == "/v1/devices/select") ||
+                    (method == "POST" && path_only(target).find("/v1/devices/") == 0 && path_only(target).find("/connect") != std::string::npos)) {
+                    const json body = parse_body(req.body());
+                    std::string wanted = body.value("id", body.value("sn", body.value("name", std::string{})));
+                    if (wanted.empty()) {
+                        const auto parts = split_path(path_only(target));
+                        if (parts.size() >= 3)
+                            wanted = parts[2];
+                    }
+                    result = finish_device_connect(wanted, body.value("timeout_sec", 20), result);
+                }
+                if (method == "GET" && path_only(target) == "/v1/print/status" &&
+                    (query_value(target, "auto_connect") == "1" || query_value(target, "auto_connect") == "true") &&
+                    !result.value("snapmaker_gateway", json::object()).value("connected", false)) {
+                    std::string wanted = query_value(target, "device_id");
+                    if (wanted.empty() && result.contains("devices") && result["devices"].is_array() && result["devices"].size() == 1)
+                        wanted = result["devices"].front().value("id", std::string{});
+                    if (!wanted.empty()) {
+                        finish_device_connect(wanted, 20, result);
+                        result = run_on_main_thread(method, target, req.body());
+                    }
+                }
                 if (method == "GET" && path_only(target) == "/v1/preview/screenshot" &&
                     query_value(std::string(req.target()), "format") != "json") {
                     res = make_png_response(base64_decode(result.value("png_base64", std::string{})));
@@ -3082,6 +3187,8 @@ struct AIControlApi::Impl
             res = make_response(static_cast<http::status>(e.status), error_json(e));
         } catch (const std::exception &e) {
             res = make_response(http::status::internal_server_error, error_json(e.what()));
+        } catch (...) {
+            res = make_response(http::status::internal_server_error, error_json("Unknown error in the slicer API handler"));
         }
 
         http::write(socket, res, ec);

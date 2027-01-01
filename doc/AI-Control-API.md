@@ -464,7 +464,7 @@ Selects a printer the same way as clicking it in the Device tab, switches the GU
 
 `id` or `sn` can be used instead of `name`. Optional `timeout_sec` defaults to 20. Optional `type` is `LAN` or `WAN`.
 
-The connect call switches to the Device tab and uses the same credential map the Device-tab connect builds: `sn`, `id`, `link_mode`, and bind fields such as `authCode`, `userid`, `clientId`, `cert`, and `key` when the device list has them. `type` is `LAN` when an IP is known and `WAN` when the printer is cloud-bound with no IP.
+The connect call switches to the Device tab and asks the Device page to select that printer, the same way a click does. It then waits until the gateway reports the printer connected. Bind secrets are not required.
 
 ```json
 { "name": "ForHead", "type": "WAN" }
@@ -476,7 +476,7 @@ Same as select, using the device id or serial number from the path. The body may
 
 ### `GET /v1/camera`
 
-Returns whether the printer camera stream is on. If no printer is connected, this returns `on: false` and `connected: false` instead of failing.
+Returns whether the printer camera stream is on. This only reads connection state. If no printer is connected, it returns `on: false` and `connected: false`.
 
 ### `POST /v1/camera`
 
