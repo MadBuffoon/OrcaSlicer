@@ -312,6 +312,23 @@ json serialize_object(Plater *plater, int obj_idx)
     };
 }
 
+double filament_diameter_mm(const Print *print, const GCodeProcessorResult *gcode, size_t extruder_id)
+{
+    if (gcode != nullptr && extruder_id < gcode->filament_diameters.size() && gcode->filament_diameters[extruder_id] > 0.f)
+        return gcode->filament_diameters[extruder_id];
+    if (print != nullptr && !print->config().filament_diameter.values.empty())
+        return print->config().filament_diameter.get_at(extruder_id);
+    return 1.75;
+}
+
+double filament_length_mm(double volume_mm3, double diameter_mm)
+{
+    if (diameter_mm <= 0.0)
+        return 0.0;
+    const double area = kPi * diameter_mm * diameter_mm * 0.25;
+    return area > 0.0 ? volume_mm3 / area : 0.0;
+}
+
 json collect_slice_result(Plater *plater, int plate_idx)
 {
     auto &plates = plater->get_partplate_list();
@@ -326,6 +343,7 @@ json collect_slice_result(Plater *plater, int plate_idx)
         {"tmp_gcode_path", plate->get_tmp_gcode_path()},
     };
 
+    GCodeProcessorResult *gcode_for_stats = plate->get_slice_result();
     if (Print *print = plate->fff_print()) {
         const PrintStatistics &stats = print->print_statistics();
         result["estimated_time"] = stats.estimated_normal_print_time;
@@ -333,10 +351,12 @@ json collect_slice_result(Plater *plater, int plate_idx)
         result["filament_used_mm"] = stats.total_used_filament;
         result["filament_used_g"] = stats.total_weight;
         json per = json::array();
+        // filament_stats stores extruded volume in mm^3, not filament length.
         for (const auto &kv : stats.filament_stats) {
+            const double diameter = filament_diameter_mm(print, gcode_for_stats, kv.first);
             per.push_back({
                 {"extruder", static_cast<int>(kv.first) + 1},
-                {"used_mm", kv.second},
+                {"used_mm", filament_length_mm(kv.second, diameter)},
             });
         }
         result["filament_per_extruder"] = per;

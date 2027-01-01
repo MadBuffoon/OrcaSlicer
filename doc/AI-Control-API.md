@@ -270,6 +270,7 @@ Returns estimated time, filament use per extruder, warnings/errors, and the G-co
     "ready_for_print": true,
     "estimated_time": "12m 4s",
     "filament_used_g": 4.2,
+    "filament_used_mm": 1400.5,
     "filament_per_extruder": [{ "extruder": 1, "used_mm": 1400.5 }],
     "warnings": [],
     "errors": [],
