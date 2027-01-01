@@ -1091,7 +1091,9 @@ void GUI_App::post_init()
         slow_bootup = true;
         BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ", slow bootup, won't render gl here.";
     }
-    if (!switch_to_3d) {
+    if (ai_headless()) {
+        BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ", skipping 3D scene init in AI headless mode";
+    } else if (!switch_to_3d) {
         BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ", begin load_gl_resources";
         mainframe->Freeze();
         plater_->canvas3D()->enable_render(false);
@@ -1157,7 +1159,7 @@ void GUI_App::post_init()
     // BBS: to be checked
 #if 1
     // show "Did you know" notification
-    if (app_config->get("show_hints") == "true" && !is_gcode_viewer()) {
+    if (!ai_headless() && app_config->get("show_hints") == "true" && !is_gcode_viewer()) {
         plater_->get_notification_manager()->push_hint_notification(false);
     }
 #endif
@@ -1196,7 +1198,7 @@ void GUI_App::post_init()
     // to popup a modal dialog on start without screwing combo boxes.
     // This is ugly but I honestly found no better way to do it.
     // Neither wxShowEvent nor wxWindowCreateEvent work reliably.
-    if (this->preset_updater) { // G-Code Viewer does not initialize preset_updater.
+    if (this->preset_updater && !ai_headless()) { // G-Code Viewer does not initialize preset_updater.
         CallAfter([this] {
            
             bool cw_showed = this->config_wizard_startup();
@@ -2747,7 +2749,7 @@ bool GUI_App::on_init_inner()
         std::string ssl_cert_store = app_config->get("tls_accepted_cert_store_location");
         bool ssl_accept = app_config->get("tls_cert_store_accepted") == "yes" && ssl_cert_store == Slic3r::Http::tls_system_cert_store();
 
-        if (!msg.empty() && !ssl_accept) {
+        if (!msg.empty() && !ssl_accept && !ai_headless()) {
             RichMessageDialog
                 dlg(nullptr,
                     wxString::Format(_L("%s\nDo you want to continue?"), msg),
@@ -2839,7 +2841,7 @@ bool GUI_App::on_init_inner()
     }
 
     SplashScreen * scrn = nullptr;
-    if (app_config->get("show_splash_screen") == "true") {
+    if (!ai_headless() && app_config->get("show_splash_screen") == "true") {
         // make a bitmap with dark grey banner on the left side
         //BBS make BBL splash screen bitmap
         wxBitmap bmp = SplashScreen::MakeBitmap();
@@ -3129,8 +3131,13 @@ bool GUI_App::on_init_inner()
 #ifdef __WINDOWS__
     mainframe->topbar()->SaveNormalRect();
 #endif
-    mainframe->Show(true);
-    BOOST_LOG_TRIVIAL(info) << "main frame firstly shown";
+    if (ai_headless()) {
+        mainframe->Hide();
+        BOOST_LOG_TRIVIAL(info) << "main frame kept hidden for AI headless mode";
+    } else {
+        mainframe->Show(true);
+        BOOST_LOG_TRIVIAL(info) << "main frame firstly shown";
+    }
     profiler.mark("mainframe->Show");
 
     obj_list()->set_min_height();
@@ -3209,7 +3216,7 @@ bool GUI_App::on_init_inner()
     flush_logs();
 
     BOOST_LOG_TRIVIAL(info) << "finished the gui app init";
-    if (m_config_corrupted) {
+    if (m_config_corrupted && !ai_headless()) {
         m_config_corrupted = false;
         show_error(nullptr,
                    _u8L(
@@ -4351,8 +4358,10 @@ void GUI_App::recreate_GUI(const wxString &msg_name)
 
     if (!preset_bundle->is_bbl_vendor()) {
         if (is_snapmaker_u1) {
-            wxString url = wxGetApp().gateway_web_url("device_control");
-            mainframe->load_printer_url(url);
+            if (!ai_headless()) {
+                wxString url = wxGetApp().gateway_web_url("device_control");
+                mainframe->load_printer_url(url);
+            }
         } else {
             std::string base_url = LOCALHOST_URL + std::to_string(wxGetApp().m_page_http_server.get_port());
             auto url = wxString::Format("%s/web/orca/missing_connection.html", from_u8(base_url));
@@ -6652,6 +6661,11 @@ void GUI_App::stop_page_http_server()
 void GUI_App::apply_ai_control_api()
 {
     AIControlApi::instance().apply_from_config();
+}
+
+bool GUI_App::ai_headless() const
+{
+    return init_params != nullptr && init_params->ai_headless;
 }
 
 void GUI_App::stop_ai_control_api()

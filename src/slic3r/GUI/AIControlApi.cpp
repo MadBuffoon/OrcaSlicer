@@ -1776,7 +1776,7 @@ json start_device_page_connect(const std::string &wanted, const std::string &typ
         throw ApiError(503, "The Snapmaker control service is not running");
 
     MainFrame *frame = wxGetApp().mainframe;
-    if (frame != nullptr)
+    if (frame != nullptr && !wxGetApp().ai_headless())
         frame->request_select_tab(MainFrame::tpMonitor);
 
     // The Device page connects through the gateway itself. Send the same
@@ -1881,6 +1881,39 @@ std::string camera_frame_url()
             return "http://" + ip + g_camera_url;
     }
     return lan_camera_frame_url();
+}
+
+bool camera_frame_is_black(const std::string &jpeg)
+{
+    if (jpeg.size() < 2048)
+        return true;
+    wxMemoryInputStream stream(jpeg.data(), jpeg.size());
+    wxImage image;
+    if (!image.LoadFile(stream, wxBITMAP_TYPE_JPEG) || !image.IsOk())
+        return jpeg.size() < 20000;
+    const int width = image.GetWidth();
+    const int height = image.GetHeight();
+    if (width <= 0 || height <= 0)
+        return true;
+    const unsigned char *data = image.GetData();
+    if (data == nullptr)
+        return true;
+    const int step = std::max(1, (width * height) / 4000);
+    double sum = 0.0;
+    double sum_sq = 0.0;
+    int count = 0;
+    for (int i = 0; i < width * height; i += step) {
+        const int offset = i * 3;
+        const double y = 0.2126 * data[offset] + 0.7152 * data[offset + 1] + 0.0722 * data[offset + 2];
+        sum += y;
+        sum_sq += y * y;
+        ++count;
+    }
+    if (count == 0)
+        return true;
+    const double mean = sum / count;
+    const double variance = std::max(0.0, sum_sq / count - mean * mean);
+    return mean < 12.0 && variance < 40.0;
 }
 
 bool jpeg_bytes(const std::string &bytes)
@@ -2157,12 +2190,20 @@ json capture_camera_snapshot(const std::string &device_id)
     if (!was_on)
         set_camera_power(true);
 
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
     bool got = false;
+    bool saw_black = false;
+    std::string black_jpeg;
     while (std::chrono::steady_clock::now() < deadline) {
         if (download_camera_frame(jpeg, error)) {
-            got = true;
-            break;
+            if (camera_frame_is_black(jpeg)) {
+                saw_black = true;
+                black_jpeg = jpeg;
+                error = "camera warming up, only black frames";
+            } else {
+                got = true;
+                break;
+            }
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(400));
     }
@@ -2173,7 +2214,9 @@ json capture_camera_snapshot(const std::string &device_id)
         } catch (...) {
         }
     }
-    if (!got)
+    if (!got && saw_black)
+        jpeg = black_jpeg;
+    if (!got && !saw_black)
         throw ApiError(504, error.empty() ? "Timed out waiting for a camera frame" : error);
 
     const std::string stamp = camera_timestamp();
@@ -2190,6 +2233,8 @@ json capture_camera_snapshot(const std::string &device_id)
         throw ApiError(500, "Could not save the camera snapshot");
     out.write(jpeg.data(), static_cast<std::streamsize>(jpeg.size()));
     out.close();
+    if (!got)
+        throw ApiError(504, "camera warming up, only black frames", json{{"snapshot_path", path.string()}});
 
     std::string encoded;
     encoded.resize(boost::beast::detail::base64::encoded_size(jpeg.size()));
@@ -2420,6 +2465,8 @@ json handle_print_status(const std::string &device_id, bool auto_connect, bool w
             out["snapshot_time"] = snap.value("snapshot_time", std::string{});
         } catch (const ApiError &e) {
             out["snapshot_error"] = e.what();
+            if (e.extra.is_object() && e.extra.contains("snapshot_path"))
+                out["snapshot_path"] = e.extra["snapshot_path"];
         } catch (const std::exception &e) {
             out["snapshot_error"] = e.what();
         }
@@ -3087,6 +3134,9 @@ void save_unsaved_for_open(Plater *plater)
 }
 
 json dispatch_on_main_impl(const std::string &method, const std::string &target, const std::string &body);
+json run_on_main_thread(const std::string &method, const std::string &target, const std::string &body);
+json finish_device_connect(const std::string &wanted, int timeout_sec, json started);
+bool headless_endpoint_allowed(const std::string &method, const std::string &path);
 
 json dispatch_on_main(const std::string &method, const std::string &target, const std::string &body)
 {
@@ -3112,6 +3162,17 @@ json dispatch_on_main_impl(const std::string &method, const std::string &target,
 
     if (method == "GET" && (path == "/v1/status" || path == "/v1"))
         return handle_status();
+    if (method == "POST" && path == "/v1/shutdown") {
+        if (!wxGetApp().ai_headless())
+            throw ApiError(404, "Unknown endpoint: POST /v1/shutdown");
+        wxGetApp().CallAfter([]() {
+            if (wxGetApp().mainframe != nullptr)
+                wxGetApp().mainframe->Close(true);
+            else
+                wxGetApp().ExitMainLoop();
+        });
+        return ok_json({{"shutting_down", true}});
+    }
 
     if (method == "GET" && path == "/v1/dialogs")
         return list_dialogs_json();
@@ -3359,6 +3420,47 @@ json dispatch_on_main_impl(const std::string &method, const std::string &target,
     throw ApiError(404, "Unknown endpoint: " + method + " " + path);
 }
 
+bool headless_endpoint_allowed(const std::string &method, const std::string &path)
+{
+    if (method == "GET" && (path == "/v1/status" || path == "/v1" || path == "/v1/devices" || path == "/v1/print/status" ||
+                            path == "/v1/camera" || path == "/v1/debug/gateway_log"))
+        return true;
+    if (method == "POST" && path == "/v1/camera/snapshot")
+        return true;
+    if (method == "GET" && path.find("/v1/devices/") == 0 && path.find("/camera/snapshot") != std::string::npos)
+        return true;
+    if (method == "POST" && path == "/v1/shutdown")
+        return true;
+    return false;
+}
+
+void start_headless_autoconnect()
+{
+    std::thread([]() {
+        try {
+            for (int i = 0; i < 40; ++i) {
+                if (wxGetApp().gateway_service() && wxGetApp().gateway_service()->is_connected())
+                    break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            }
+            if (wxGetApp().gateway_device_connected())
+                return;
+            json devices = run_on_main_thread("GET", "/v1/devices", "");
+            std::string wanted;
+            if (devices.contains("snapmaker_gateway") && devices["snapmaker_gateway"].is_object())
+                wanted = devices["snapmaker_gateway"].value("id", std::string{});
+            if (wanted.empty() && devices.contains("devices") && devices["devices"].is_array() && !devices["devices"].empty())
+                wanted = devices["devices"].front().value("id", std::string{});
+            if (!wanted.empty())
+                finish_device_connect(wanted, 25, json::object());
+        } catch (const std::exception &e) {
+            BOOST_LOG_TRIVIAL(warning) << "AI headless auto-connect failed: " << e.what();
+        } catch (...) {
+            BOOST_LOG_TRIVIAL(warning) << "AI headless auto-connect failed";
+        }
+    }).detach();
+}
+
 bool dialog_endpoint(const std::string &method, const std::string &target)
 {
     const std::string path = path_only(target);
@@ -3546,6 +3648,8 @@ struct AIControlApi::Impl
                 res = make_response(http::status::unauthorized, error_json("Missing or invalid X-AI-Control-Token header"));
             } else if (req.method() == http::verb::options) {
                 res = make_response(http::status::ok, ok_json());
+            } else if (wxGetApp().ai_headless() && !headless_endpoint_allowed(std::string(req.method_string()), path_only(std::string(req.target())))) {
+                res = make_response(http::status::forbidden, json{{"error", "not available in headless mode"}});
             } else if (req.method() == http::verb::get && path_only(std::string(req.target())) == "/v1/debug/gateway_log") {
                 res = make_response(http::status::ok, ai_control_traffic_log_json());
             } else {
@@ -3764,7 +3868,7 @@ void AIControlApi::apply_from_config()
 
     if (cfg->get(kPortKey).empty())
         cfg->set(kPortKey, std::to_string(kDefaultPort));
-    if (!cfg->get_bool(kEnabledKey)) {
+    if (!cfg->get_bool(kEnabledKey) && !wxGetApp().ai_headless()) {
         stop();
         return;
     }
@@ -3777,9 +3881,13 @@ void AIControlApi::apply_from_config()
         port = kDefaultPort;
     }
 
-    if (is_running() && this->port() == port && this->token() == token)
-        return;
-    start(port, token);
+    if (!(is_running() && this->port() == port && this->token() == token))
+        start(port, token);
+    if (wxGetApp().ai_headless()) {
+        static std::atomic<bool> started{false};
+        if (!started.exchange(true))
+            start_headless_autoconnect();
+    }
 }
 
 } // namespace GUI

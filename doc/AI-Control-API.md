@@ -499,7 +499,9 @@ Turns the camera stream on or off. This is the only printer-side change these en
 
 ### `GET /v1/devices/{id}/camera/snapshot`
 
-Turns the camera on if it was off, waits for the first JPEG frame, saves it, and turns the camera back off if it was off before. The frame URL comes from `camera.start_monitor` when the printer returns one. If that frame cannot be read, the snapshot also tries the LAN URL `http://<printer-ip>/server/files/camera/monitor.jpg`. Encrypted frames are decrypted the same way the Device page does: PBKDF2 key and IV from the printer serial plus the `pw` and hex `salt` returned by `camera.start_monitor`, then AES-256-CBC after skipping the first 16 bytes. A failed snapshot error includes the frame length, content type, first bytes, and which key source was tried. Returns `snapshot_path` and `snapshot_time`. Optional `timeout` is 15 seconds.
+Turns the camera on if it was off, waits for a usable JPEG frame, saves it, and turns the camera back off if it was off before. The frame URL comes from `camera.start_monitor` when the printer returns one. If that frame cannot be read, the snapshot also tries the LAN URL `http://<printer-ip>/server/files/camera/monitor.jpg`. Encrypted frames are decrypted the same way the Device page does: PBKDF2 key and IV from the printer serial plus the `pw` and hex `salt` returned by `camera.start_monitor`, then AES-256-CBC after skipping the first 16 bytes. A failed snapshot error includes the frame length, content type, first bytes, and which key source was tried. Returns `snapshot_path` and `snapshot_time`.
+
+Right after the camera starts, the printer can return a small all-black JPEG while the sensor warms up. The snapshot decodes each frame and retries for up to 20 seconds until a frame has real brightness. If only black frames arrive, the black frame is still saved and the response includes `snapshot_path` plus `snapshot_error` or HTTP 504 with `"camera warming up, only black frames"`. The camera is still turned back off if it was off.
 
 ### `GET /v1/print/status`
 
@@ -509,7 +511,7 @@ Returns a compact `summary` with filename, state, progress (`virtual_sdcard.prog
 
 `auto_connect=1` selects the last or only known printer when none is connected.
 
-`snapshot=1` runs the same camera on, grab, restore-off flow and adds `snapshot_path` and `snapshot_time`. If the camera fails, the status is still returned with `snapshot_error`.
+`snapshot=1` runs the same camera on, grab, restore-off flow and adds `snapshot_path` and `snapshot_time`. Black warm-up frames are retried for up to 20 seconds. If the camera fails, or only black frames arrive, the status is still returned with `snapshot_error`. A black-frame timeout also includes the saved `snapshot_path`.
 
 These endpoints never send, start, pause, resume, or stop a print, and they never change printer settings.
 
@@ -555,6 +557,40 @@ If the flag is missing, the API returns HTTP 400 and does not show a start flow.
 If the person cancels the dialog, the API returns HTTP 403 and the print does not start.
 
 After confirmation, the existing Snapmaker print preprocessing page is opened. The print still does not start from the HTTP request alone.
+
+## Headless status mode
+
+`--ai-headless` and `--ai-monitor` start Orca with no visible main window. Splash, first-run, update, and login dialogs are skipped. The AI Control API starts even if the Preferences checkbox is off, using the stored port and token. The Snapmaker gateway and the saved account session start from the datadir, and the current or first bound printer is connected with `action.device.connect`. The Device webview is not created.
+
+In this mode only these endpoints are available:
+
+- `GET /v1/status` and `GET /v1`
+- `GET /v1/devices`
+- `GET /v1/print/status`, including `snapshot=1`
+- `GET /v1/camera`
+- `POST /v1/camera/snapshot`
+- `GET /v1/devices/{id}/camera/snapshot`
+- `GET /v1/debug/gateway_log`
+- `POST /v1/shutdown`
+
+Every other endpoint returns HTTP 403 `{"error":"not available in headless mode"}`.
+
+`POST /v1/shutdown` exits the process with no save prompt.
+
+The 3D window is created but never shown. Close any normal Orca window first if you want this process to own the printer connection. Headless mode skips the single-instance handoff so it can start beside a closed GUI.
+
+PowerShell:
+
+```powershell
+$exe = "C:\path\to\Snapmaker_Orca.exe"
+Start-Process -FilePath $exe -ArgumentList "--ai-headless"
+# Wait until the API is listening. Token is ai_control_api_token in the datadir config.
+$token = "paste-token-here"
+$headers = @{ "X-AI-Control-Token" = $token }
+Invoke-RestMethod -Uri "http://127.0.0.1:13640/v1/print/status" -Headers $headers
+Invoke-RestMethod -Uri "http://127.0.0.1:13640/v1/print/status?snapshot=1" -Headers $headers
+Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:13640/v1/shutdown" -Headers $headers
+```
 
 ## Example session
 
