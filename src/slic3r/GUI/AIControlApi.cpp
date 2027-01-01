@@ -12,6 +12,9 @@
 #include "WebPreprintDialog.hpp"
 #include "SSWCP.hpp"
 #include "MainFrame.hpp"
+#include "GLCanvas3D.hpp"
+#include "GCodeViewer.hpp"
+#include "IMSlider.hpp"
 
 #include "libslic3r/AppConfig.hpp"
 #include "libslic3r/PresetBundle.hpp"
@@ -19,6 +22,7 @@
 #include "libslic3r/Model.hpp"
 #include "libslic3r/Format/bbs_3mf.hpp"
 #include "libslic3r/Utils.hpp"
+#include "slic3r/Utils/Http.hpp"
 #include "slic3r/Utils/GatewayDevice.hpp"
 #include "slic3r/Utils/GatewayService.hpp"
 #include "slic3r/Utils/GatewayProtocol.hpp"
@@ -28,6 +32,7 @@
 #include <boost/asio.hpp>
 #include <boost/beast/core.hpp>
 #include <boost/beast/http.hpp>
+#include <boost/beast/core/detail/base64.hpp>
 #include <boost/filesystem.hpp>
 #include <boost/log/trivial.hpp>
 #include <boost/uuid/random_generator.hpp>
@@ -39,6 +44,12 @@
 
 #include <wx/app.h>
 #include <wx/thread.h>
+#include <wx/image.h>
+#include <wx/bitmap.h>
+#include <wx/mstream.h>
+#include <wx/glcanvas.h>
+
+#include <GL/glew.h>
 
 #include <algorithm>
 #include <atomic>
@@ -51,6 +62,7 @@
 #include <sstream>
 #include <thread>
 #include <unordered_set>
+#include <deque>
 #include <vector>
 
 namespace Slic3r {
@@ -81,6 +93,7 @@ const std::unordered_set<std::string> kSupportKeys = {
     "support_interface_bottom_layers",
     "support_base_pattern",
     "support_interface_pattern",
+    "support_critical_regions_only",
     "tree_support_branch_angle",
     "tree_support_wall_count",
     "raft_layers",
@@ -164,6 +177,13 @@ std::string path_only(const std::string &target)
     return q == std::string::npos ? target : target.substr(0, q);
 }
 
+std::string decode_url_component(const std::string &text)
+{
+    std::string plus_as_space = text;
+    std::replace(plus_as_space.begin(), plus_as_space.end(), '+', ' ');
+    return Http::url_decode(plus_as_space);
+}
+
 std::string query_value(const std::string &target, const std::string &key)
 {
     const auto q = target.find('?');
@@ -175,7 +195,7 @@ std::string query_value(const std::string &target, const std::string &key)
         const auto eq = pair.find('=');
         const std::string k = eq == std::string::npos ? pair : pair.substr(0, eq);
         if (k == key)
-            return eq == std::string::npos ? std::string{} : pair.substr(eq + 1);
+            return eq == std::string::npos ? std::string{} : decode_url_component(pair.substr(eq + 1));
     }
     return {};
 }
@@ -187,7 +207,7 @@ std::vector<std::string> split_path(const std::string &path)
     std::string item;
     while (std::getline(ss, item, '/')) {
         if (!item.empty())
-            parts.push_back(item);
+            parts.push_back(decode_url_component(item));
     }
     return parts;
 }
@@ -390,7 +410,113 @@ json collect_slice_result(Plater *plater, int plate_idx)
     return result;
 }
 
-void apply_print_config_changes(const json &changes, bool allow_any_known_key, bool supports_only)
+bool preset_is_ai(const Preset &preset)
+{
+    return preset.is_ai_preset || boost::algorithm::starts_with(preset.name, "[AI] ");
+}
+
+std::string preset_group_name(const Preset &preset)
+{
+    if (preset.is_system || preset.is_default)
+        return "system";
+    if (preset_is_ai(preset))
+        return "ai";
+    return "user";
+}
+
+Preset::Type preset_type_from_api(const std::string &type)
+{
+    if (type == "process" || type == "print")
+        return Preset::TYPE_PRINT;
+    if (type == "filament")
+        return Preset::TYPE_FILAMENT;
+    if (type == "printer" || type == "machine")
+        return Preset::TYPE_PRINTER;
+    throw ApiError(400, "type must be process, filament, or printer");
+}
+
+PresetCollection &preset_collection_for(PresetBundle *bundle, Preset::Type type)
+{
+    if (type == Preset::TYPE_PRINT)
+        return bundle->prints;
+    if (type == Preset::TYPE_FILAMENT)
+        return bundle->filaments;
+    if (type == Preset::TYPE_PRINTER)
+        return bundle->printers;
+    throw ApiError(400, "Unsupported preset type");
+}
+
+void refresh_preset_ui(Preset::Type type)
+{
+    if (Tab *tab = wxGetApp().get_tab(type)) {
+        tab->update_tab_ui(true);
+        tab->update_dirty();
+    }
+    if (Plater *plater = wxGetApp().plater())
+        plater->sidebar().update_all_preset_comboboxes();
+}
+
+std::string ineffective_setting_warning(const std::string &key, const DynamicPrintConfig &config)
+{
+    const bool have_raft = config.has("raft_layers") && config.opt_int("raft_layers") > 0;
+    const bool have_support = (config.has("enable_support") && config.opt_bool("enable_support")) || have_raft;
+    const SupportType support_type = config.has("support_type") ? config.opt_enum<SupportType>("support_type") : stNormalAuto;
+    const bool support_is_tree = config.has("enable_support") && config.opt_bool("enable_support") && is_tree(support_type);
+
+    if (key == "support_critical_regions_only") {
+        if (!(is_auto(support_type) && support_is_tree))
+            return "support_critical_regions_only only applies to tree(auto) supports";
+        return {};
+    }
+    if (key == "support_threshold_angle" || key == "support_threshold_overlap") {
+        if (!have_support || !is_auto(support_type))
+            return key + " only applies when supports are enabled and support_type is auto";
+        return {};
+    }
+    if (key == "tree_support_branch_angle" || key == "tree_support_wall_count") {
+        if (!support_is_tree)
+            return key + " only applies to tree supports";
+        return {};
+    }
+    if (key != "enable_support" && key != "support_type" && boost::algorithm::starts_with(key, "support_") && !have_support)
+        return key + " has no effect while supports are disabled";
+    if (key != "support_style" && key != "support_type" && boost::algorithm::starts_with(key, "tree_support_") && !support_is_tree)
+        return key + " only applies to tree supports";
+
+    if ((key == "brim_width" || key == "brim_object_gap") && config.has("brim_type") &&
+        config.opt_enum<BrimType>("brim_type") == btNoBrim)
+        return key + " has no effect while brim_type is no_brim";
+    if ((key == "skirt_distance" || key == "skirt_loops") && key == "skirt_distance" &&
+        config.has("skirt_loops") && config.opt_int("skirt_loops") <= 0)
+        return "skirt_distance has no effect while skirt_loops is 0";
+    if (key == "brim_width" && config.has("brim_type")) {
+        const BrimType brim = config.opt_enum<BrimType>("brim_type");
+        if (brim == btAutoBrim || brim == btPainted)
+            return "brim_width has no effect for this brim_type";
+    }
+    if (boost::algorithm::starts_with(key, "ironing_") && key != "ironing_type" && config.has("ironing_type") &&
+        config.opt_enum<IroningType>("ironing_type") == IroningType::NoIroning)
+        return key + " has no effect while ironing is off";
+    return {};
+}
+
+json warnings_for_changed_keys(const json &changes)
+{
+    json warnings = json::array();
+    if (!changes.is_object())
+        return warnings;
+    const DynamicPrintConfig &config = require_bundle()->prints.get_edited_preset().config;
+    for (auto it = changes.begin(); it != changes.end(); ++it) {
+        if (it.key() == "ok")
+            continue;
+        const std::string warning = ineffective_setting_warning(it.key(), config);
+        if (!warning.empty())
+            warnings.push_back(warning);
+    }
+    return warnings;
+}
+
+json apply_print_config_changes(const json &changes, bool allow_any_known_key, bool supports_only)
 {
     if (!changes.is_object())
         throw ApiError(400, "Settings body must be a JSON object of key/value pairs");
@@ -439,14 +565,23 @@ void apply_print_config_changes(const json &changes, bool allow_any_known_key, b
         throw ApiError(400, msg);
     }
 
-    if (tab != nullptr)
+    if (tab != nullptr) {
+        // Same path as editing the Process tab: write the edited preset, mark it
+        // modified, and reload the Process widgets so the on-screen controls change.
         tab->load_config(cfg);
-    else
+        tab->reload_config();
+        tab->update_dirty();
+        tab->update();
+        tab->update_frequently_changed_parameters();
+    } else {
         bundle->prints.get_edited_preset().config.apply(cfg);
+        bundle->prints.update_dirty();
+    }
 
     Plater *plater = require_plater();
     plater->on_config_change(bundle->full_config());
-    plater->update(true, true);
+    plater->update(false, true);
+    return warnings_for_changed_keys(changes);
 }
 
 json read_keys_from_full_config(const std::vector<std::string> &keys)
@@ -977,6 +1112,361 @@ json handle_print_status(const std::string &device_id)
     return out;
 }
 
+json list_presets_json(const std::string &type_name)
+{
+    PresetBundle *bundle = require_bundle();
+    const Preset::Type type = preset_type_from_api(type_name);
+    PresetCollection &collection = preset_collection_for(bundle, type);
+    json presets = json::array();
+    const std::deque<Preset> &all = collection.get_presets();
+    for (const Preset &preset : all) {
+        if (preset.is_default)
+            continue;
+        json item = {
+            {"name", preset.name},
+            {"group", preset_group_name(preset)},
+            {"compatible", preset.is_compatible},
+            {"visible", preset.is_visible},
+        };
+        if (type == Preset::TYPE_FILAMENT) {
+            json slots = json::array();
+            for (size_t i = 0; i < bundle->filament_presets.size(); ++i) {
+                if (bundle->filament_presets[i] == preset.name)
+                    slots.push_back(static_cast<int>(i) + 1);
+            }
+            item["selected"] = !slots.empty();
+            item["selected_slots"] = slots;
+        } else {
+            item["selected"] = collection.get_selected_preset_name() == preset.name;
+        }
+        presets.push_back(item);
+    }
+    json result = {{"type", type_name}, {"presets", presets}};
+    if (type == Preset::TYPE_FILAMENT)
+        result["selected"] = bundle->filament_presets;
+    else
+        result["selected"] = collection.get_selected_preset_name();
+    return ok_json(result);
+}
+
+json select_preset_json(const json &body)
+{
+    if (!body.contains("type") || !body["type"].is_string() || !body.contains("name") || !body["name"].is_string())
+        throw ApiError(400, "Need string fields 'type' and 'name'");
+    const std::string type_name = body["type"].get<std::string>();
+    const std::string name = body["name"].get<std::string>();
+    const Preset::Type type = preset_type_from_api(type_name);
+    PresetBundle *bundle = require_bundle();
+    PresetCollection &collection = preset_collection_for(bundle, type);
+    if (collection.find_preset(name) == nullptr)
+        throw ApiError(404, "Unknown preset: " + name);
+
+    Tab *tab = wxGetApp().get_tab(type);
+    if (tab == nullptr)
+        throw ApiError(503, "The preset tab is not ready");
+
+    if (type == Preset::TYPE_FILAMENT) {
+        if (!body.contains("slot") || !body["slot"].is_number_integer())
+            throw ApiError(400, "Filament selection needs slot 1 to 4");
+        const int slot = body["slot"].get<int>();
+        if (slot < 1 || slot > 4)
+            throw ApiError(400, "Filament slot must be from 1 to 4");
+        const size_t idx = static_cast<size_t>(slot - 1);
+        if (idx >= bundle->filament_presets.size())
+            throw ApiError(400, "This printer does not have that filament slot");
+        bundle->set_filament_preset(idx, name);
+        if (!tab->select_preset(name, false, "", true))
+            throw ApiError(409, "Could not select filament preset: " + name);
+        Plater *plater = require_plater();
+        plater->on_filaments_change(bundle->filament_presets.size());
+        plater->sidebar().update_all_preset_comboboxes();
+        plater->update_filament_colors_in_full_config();
+    } else {
+        if (!tab->select_preset(name, false, "", true))
+            throw ApiError(409, "Could not select preset: " + name);
+        require_plater()->sidebar().update_all_preset_comboboxes();
+        require_plater()->on_config_change(bundle->full_config());
+    }
+    refresh_preset_ui(type);
+    return list_presets_json(type_name);
+}
+
+void validate_preset_name(const std::string &name)
+{
+    if (name.empty())
+        throw ApiError(400, "Preset name is empty");
+    if (name.find_first_of("\\/:*?\"<>|") != std::string::npos)
+        throw ApiError(400, "Preset name contains an invalid character");
+}
+
+json save_preset_json(const json &body)
+{
+    if (!body.contains("type") || !body["type"].is_string() || !body.contains("name") || !body["name"].is_string())
+        throw ApiError(400, "Need string fields 'type' and 'name'");
+    const std::string type_name = body["type"].get<std::string>();
+    const std::string name = body["name"].get<std::string>();
+    const std::string group = body.value("group", std::string("user"));
+    const bool overwrite = body.value("overwrite", false);
+    if (group != "user" && group != "ai")
+        throw ApiError(400, "group must be user or ai");
+    validate_preset_name(name);
+
+    const Preset::Type type = preset_type_from_api(type_name);
+    PresetBundle *bundle = require_bundle();
+    PresetCollection &collection = preset_collection_for(bundle, type);
+    if (Preset *existing = collection.find_preset(name, false, true)) {
+        if (existing->is_system || existing->is_default)
+            throw ApiError(403, "System presets cannot be overwritten");
+        if (!overwrite)
+            throw ApiError(409, "Preset already exists. Pass overwrite=true to replace it.");
+    }
+
+    Tab *tab = wxGetApp().get_tab(type);
+    if (tab == nullptr)
+        throw ApiError(503, "The preset tab is not ready");
+    tab->save_preset(name);
+
+    Preset *saved = collection.find_preset(name, false, true);
+    if (saved == nullptr)
+        throw ApiError(500, "Saving the preset failed");
+    saved->is_ai_preset = (group == "ai");
+    saved->save_info();
+    refresh_preset_ui(type);
+    return ok_json({
+        {"type", type_name},
+        {"name", saved->name},
+        {"group", preset_group_name(*saved)},
+        {"selected", true},
+    });
+}
+
+json delete_ai_preset_json(const std::string &type_name, const std::string &name)
+{
+    const Preset::Type type = preset_type_from_api(type_name);
+    PresetBundle *bundle = require_bundle();
+    PresetCollection &collection = preset_collection_for(bundle, type);
+    Preset *preset = collection.find_preset(name, false, true);
+    if (preset == nullptr)
+        throw ApiError(404, "Unknown preset: " + name);
+    if (!preset_is_ai(*preset))
+        throw ApiError(403, "Only AI presets can be deleted through this API");
+
+    const bool selected = (type == Preset::TYPE_FILAMENT)
+        ? std::find(bundle->filament_presets.begin(), bundle->filament_presets.end(), name) != bundle->filament_presets.end()
+        : collection.get_selected_preset_name() == name;
+
+    Tab *tab = wxGetApp().get_tab(type);
+    if (selected) {
+        if (tab == nullptr)
+            throw ApiError(503, "The preset tab is not ready");
+        // Select another visible preset first, then remove the AI preset.
+        std::string fallback;
+        for (const Preset &candidate : collection.get_presets()) {
+            if (candidate.name != name && candidate.is_visible && !candidate.is_default) {
+                fallback = candidate.name;
+                break;
+            }
+        }
+        if (fallback.empty())
+            throw ApiError(409, "Cannot delete the only remaining preset");
+        if (type == Preset::TYPE_FILAMENT) {
+            for (size_t i = 0; i < bundle->filament_presets.size(); ++i) {
+                if (bundle->filament_presets[i] == name)
+                    bundle->set_filament_preset(i, fallback);
+            }
+        }
+        tab->select_preset(fallback, false, "", true);
+    }
+    if (!collection.delete_preset(name))
+        throw ApiError(500, "Could not delete preset: " + name);
+    refresh_preset_ui(type);
+    return ok_json({{"deleted", name}, {"type", type_name}, {"group", "ai"}});
+}
+
+IMSlider *require_layers_slider(Plater *plater)
+{
+    GLCanvas3D *canvas = plater->get_preview_canvas3D();
+    if (canvas == nullptr)
+        throw ApiError(503, "The preview canvas is not ready");
+    IMSlider *slider = canvas->get_gcode_viewer().get_layers_slider();
+    if (slider == nullptr)
+        throw ApiError(503, "The preview layer slider is not ready");
+    return slider;
+}
+
+void apply_preview_layer_range(Plater *plater)
+{
+    GLCanvas3D *canvas = plater->get_preview_canvas3D();
+    if (canvas == nullptr)
+        return;
+    canvas->set_as_dirty();
+    canvas->render();
+}
+
+json preview_layers_json()
+{
+    Plater *plater = require_plater();
+    IMSlider *slider = require_layers_slider(plater);
+    const std::vector<double> &zs = plater->get_preview_canvas3D()->get_gcode_viewer().get_layers_zs();
+    if (zs.empty() || slider->GetMaxValue() < slider->GetMinValue())
+        throw ApiError(409, "No sliced layers are loaded in Preview. Slice the plate and open Preview first.");
+    json heights = json::array();
+    for (double z : zs)
+        heights.push_back(z);
+    return ok_json({
+        {"layer_count", static_cast<int>(zs.size())},
+        {"current_top", slider->GetHigherValue()},
+        {"current_bottom", slider->GetLowerValue()},
+        {"current_top_z_mm", slider->GetHigherValueD()},
+        {"current_bottom_z_mm", slider->GetLowerValueD()},
+        {"z_heights", heights},
+    });
+}
+
+int closest_layer_index(const std::vector<double> &zs, double z_mm)
+{
+    if (zs.empty())
+        return -1;
+    int best = 0;
+    double best_delta = std::abs(zs[0] - z_mm);
+    for (size_t i = 1; i < zs.size(); ++i) {
+        const double delta = std::abs(zs[i] - z_mm);
+        if (delta < best_delta) {
+            best_delta = delta;
+            best = static_cast<int>(i);
+        }
+    }
+    return best;
+}
+
+json set_preview_layer_json(const json &body)
+{
+    Plater *plater = require_plater();
+    plater->select_view_3D("Preview");
+    IMSlider *slider = require_layers_slider(plater);
+    const std::vector<double> &zs = plater->get_preview_canvas3D()->get_gcode_viewer().get_layers_zs();
+    if (zs.empty())
+        throw ApiError(409, "No sliced layers are loaded in Preview. Slice the plate first.");
+
+    const int max_index = static_cast<int>(zs.size()) - 1;
+    int top = slider->GetHigherValue();
+    int bottom = slider->GetLowerValue();
+    if (body.contains("z_mm")) {
+        if (!body["z_mm"].is_number())
+            throw ApiError(400, "z_mm must be a number");
+        top = closest_layer_index(zs, body["z_mm"].get<double>());
+    }
+    if (body.contains("top")) {
+        if (!body["top"].is_number_integer())
+            throw ApiError(400, "top must be a layer index");
+        top = body["top"].get<int>();
+    }
+    if (body.contains("bottom")) {
+        if (!body["bottom"].is_number_integer())
+            throw ApiError(400, "bottom must be a layer index");
+        bottom = body["bottom"].get<int>();
+    }
+    if (!body.contains("top") && !body.contains("z_mm") && !body.contains("bottom"))
+        throw ApiError(400, "Need top, bottom, or z_mm");
+    if (top < 0 || top > max_index || bottom < 0 || bottom > max_index)
+        throw ApiError(400, "Layer index is outside 0.." + std::to_string(max_index));
+    if (bottom > top)
+        throw ApiError(400, "bottom cannot be above top");
+
+    slider->SetSelectionSpan(bottom, top);
+    apply_preview_layer_range(plater);
+    return preview_layers_json();
+}
+
+std::string capture_preview_png(int &width, int &height)
+{
+    Plater *plater = require_plater();
+    plater->select_view_3D("Preview");
+    GLCanvas3D *canvas = plater->get_preview_canvas3D();
+    if (canvas == nullptr)
+        throw ApiError(503, "The preview canvas is not ready");
+    apply_preview_layer_range(plater);
+
+    const Size size = canvas->get_canvas_size();
+    width = size.get_width();
+    height = size.get_height();
+    if (width <= 0 || height <= 0)
+        throw ApiError(409, "The preview canvas has no size yet");
+
+    std::vector<unsigned char> rgba(static_cast<size_t>(width) * static_cast<size_t>(height) * 4, 0);
+    ::glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
+
+    wxImage image(width, height);
+    image.InitAlpha();
+    for (int y = 0; y < height; ++y) {
+        const int src_y = height - 1 - y;
+        for (int x = 0; x < width; ++x) {
+            const size_t offset = (static_cast<size_t>(src_y) * static_cast<size_t>(width) + static_cast<size_t>(x)) * 4;
+            image.SetRGB(x, y, rgba[offset], rgba[offset + 1], rgba[offset + 2]);
+            image.SetAlpha(x, y, rgba[offset + 3]);
+        }
+    }
+
+    wxMemoryOutputStream stream;
+    if (!image.SaveFile(stream, wxBITMAP_TYPE_PNG))
+        throw ApiError(500, "Could not encode the preview screenshot as PNG");
+    wxStreamBuffer *buffer = stream.GetOutputStreamBuffer();
+    return std::string(static_cast<const char *>(buffer->GetBufferStart()), buffer->GetBufferSize());
+}
+
+json preview_screenshot_json()
+{
+    int width = 0;
+    int height = 0;
+    const std::string png = capture_preview_png(width, height);
+    std::string encoded;
+    encoded.resize(boost::beast::detail::base64::encoded_size(png.size()));
+    encoded.resize(boost::beast::detail::base64::encode(encoded.data(), png.data(), png.size()));
+    return ok_json({
+        {"content_type", "image/png"},
+        {"width", width},
+        {"height", height},
+        {"png_base64", encoded},
+    });
+}
+
+json switch_view_json(const json &body)
+{
+    if (!body.contains("tab") || !body["tab"].is_string())
+        throw ApiError(400, "Need string field 'tab' with prepare or preview");
+    const std::string tab = body["tab"].get<std::string>();
+    Plater *plater = require_plater();
+    if (tab == "prepare" || tab == "3d") {
+        plater->select_view_3D("3D");
+    } else if (tab == "preview") {
+        plater->select_view_3D("Preview");
+    } else {
+        throw ApiError(400, "tab must be prepare or preview");
+    }
+    return ok_json({
+        {"tab", tab == "preview" ? "preview" : "prepare"},
+        {"preview_shown", plater->is_preview_shown()},
+    });
+}
+
+void start_slice_like_gui(Plater *plater, bool all_plates)
+{
+    const DynamicPrintConfig &config = require_bundle()->full_config();
+    auto &print = plater->get_partplate_list().get_current_fff_print();
+    const int num_extruders = static_cast<int>(require_bundle()->filament_presets.size());
+    Model::setExtruderParams(config, num_extruders);
+    Model::setPrintSpeedTable(config, print.config());
+
+    if (all_plates) {
+        if (!plater->guard_before_slice_all())
+            throw ApiError(409, "Slice all was blocked by the slicer guard");
+    } else if (!plater->guard_before_slice_plate()) {
+        throw ApiError(409, "Slice was blocked by the slicer guard");
+    }
+    if (!plater->reslice(all_plates ? "ai_control_api_all" : "ai_control_api"))
+        throw ApiError(500, "Slicing did not start");
+}
+
 json dispatch_on_main(const std::string &method, const std::string &target, const std::string &body)
 {
     const std::string path = path_only(target);
@@ -1026,16 +1516,46 @@ json dispatch_on_main(const std::string &method, const std::string &target, cons
     if (parts.size() == 3 && parts[1] == "filaments" && (method == "POST" || method == "PUT"))
         return handle_filament_set(parse_int_part(parts[2], "filament slot"), payload);
 
+    if (method == "GET" && path == "/v1/presets") {
+        const std::string type_name = query_value(target, "type");
+        if (type_name.empty())
+            throw ApiError(400, "Need query parameter type=process, filament, or printer");
+        return list_presets_json(type_name);
+    }
+    if (method == "POST" && path == "/v1/presets/select")
+        return select_preset_json(payload);
+    if (method == "POST" && path == "/v1/presets/save")
+        return save_preset_json(payload);
+    if (method == "DELETE" && parts.size() >= 4 && parts[1] == "presets") {
+        std::string name = parts[3];
+        for (size_t i = 4; i < parts.size(); ++i)
+            name += "/" + parts[i];
+        return delete_ai_preset_json(parts[2], name);
+    }
+    if (method == "POST" && path == "/v1/view")
+        return switch_view_json(payload);
+    if (method == "GET" && path == "/v1/preview/layers") {
+        require_plater()->select_view_3D("Preview");
+        return preview_layers_json();
+    }
+    if (method == "POST" && path == "/v1/preview/layer")
+        return set_preview_layer_json(payload);
+    if (method == "GET" && path == "/v1/preview/screenshot")
+        return preview_screenshot_json();
+
     if (method == "GET" && path == "/v1/supports") {
         std::vector<std::string> keys(kSupportKeys.begin(), kSupportKeys.end());
         std::sort(keys.begin(), keys.end());
         return ok_json({{"settings", read_keys_from_full_config(keys)}});
     }
     if (method == "POST" && path == "/v1/supports") {
-        apply_print_config_changes(payload, false, true);
+        json warnings = apply_print_config_changes(payload, false, true);
         std::vector<std::string> keys(kSupportKeys.begin(), kSupportKeys.end());
         std::sort(keys.begin(), keys.end());
-        return ok_json({{"settings", read_keys_from_full_config(keys)}});
+        json result = {{"settings", read_keys_from_full_config(keys)}};
+        if (!warnings.empty())
+            result["warnings"] = warnings;
+        return ok_json(result);
     }
 
     if (method == "GET" && path == "/v1/settings") {
@@ -1056,21 +1576,30 @@ json dispatch_on_main(const std::string &method, const std::string &target, cons
         return ok_json({{"settings", read_keys_from_full_config(keys)}});
     }
     if (method == "POST" && path == "/v1/settings") {
-        apply_print_config_changes(payload, false, false);
-        return ok_json({{"settings", payload}});
+        json warnings = apply_print_config_changes(payload, false, false);
+        json result = {{"settings", payload}};
+        if (!warnings.empty())
+            result["warnings"] = warnings;
+        return ok_json(result);
     }
 
     if (parts.size() == 3 && parts[1] == "config" && method == "GET")
         return ok_json({{"key", parts[2]}, {"value", read_keys_from_full_config({parts[2]})[parts[2]]}});
     if (method == "POST" && path == "/v1/config") {
-        apply_print_config_changes(payload, true, false);
-        return ok_json({{"updated", payload}});
+        json warnings = apply_print_config_changes(payload, true, false);
+        json result = {{"updated", payload}};
+        if (!warnings.empty())
+            result["warnings"] = warnings;
+        return ok_json(result);
     }
     if (parts.size() == 3 && parts[1] == "config" && method == "POST") {
         json one = json::object();
         one[parts[2]] = payload.contains("value") ? payload["value"] : payload;
-        apply_print_config_changes(one, true, false);
-        return ok_json({{"key", parts[2]}, {"value", read_keys_from_full_config({parts[2]})[parts[2]]}});
+        json warnings = apply_print_config_changes(one, true, false);
+        json result = {{"key", parts[2]}, {"value", read_keys_from_full_config({parts[2]})[parts[2]]}};
+        if (!warnings.empty())
+            result["warnings"] = warnings;
+        return ok_json(result);
     }
 
     if (method == "POST" && path == "/v1/slice") {
@@ -1085,12 +1614,15 @@ json dispatch_on_main(const std::string &method, const std::string &target, cons
             if (plater->select_plate(plate) != 0)
                 throw ApiError(400, "Could not select plate " + std::to_string(plate));
         }
-        if (!plater->reslice("ai_control_api"))
-            throw ApiError(500, "Slicing did not start");
+        start_slice_like_gui(plater, all_plates);
+        const bool show_preview = payload.value("show_preview", true);
+        if (show_preview)
+            plater->select_view_3D("Preview");
         return ok_json({
             {"started", true},
             {"all_plates", all_plates},
             {"plate", plater->get_partplate_list().get_curr_plate_index()},
+            {"show_preview", show_preview},
             {"note", "Poll GET /v1/slice until slicing is false, or pass wait=true."},
         });
     }
@@ -1223,6 +1755,27 @@ http::response<http::string_body> make_response(http::status status, const json 
     return res;
 }
 
+http::response<http::string_body> make_png_response(const std::string &png)
+{
+    http::response<http::string_body> res{http::status::ok, 11};
+    res.set(http::field::server, "SnapmakerOrca-AIControl");
+    res.set(http::field::content_type, "image/png");
+    res.set(http::field::cache_control, "no-store");
+    res.keep_alive(false);
+    res.body() = png;
+    res.prepare_payload();
+    return res;
+}
+
+std::string base64_decode(const std::string &encoded)
+{
+    std::string decoded;
+    decoded.resize(boost::beast::detail::base64::decoded_size(encoded.size()));
+    const auto result = boost::beast::detail::base64::decode(decoded.data(), encoded.data(), encoded.size());
+    decoded.resize(result.first);
+    return decoded;
+}
+
 } // namespace
 
 struct AIControlApi::Impl
@@ -1264,7 +1817,12 @@ struct AIControlApi::Impl
                 json result = run_on_main_thread(method, target, req.body());
                 if (method == "POST" && path_only(target) == "/v1/slice")
                     result = finish_slice_request(parse_body(req.body()), result);
-                res = make_response(http::status::ok, result);
+                if (method == "GET" && path_only(target) == "/v1/preview/screenshot" &&
+                    query_value(std::string(req.target()), "format") != "json") {
+                    res = make_png_response(base64_decode(result.value("png_base64", std::string{})));
+                } else {
+                    res = make_response(http::status::ok, result);
+                }
             }
         } catch (const ApiError &e) {
             res = make_response(static_cast<http::status>(e.status), error_json(e.what()));

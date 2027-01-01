@@ -194,9 +194,85 @@ Starts auto-arrange for the current plate.
 
 Starts auto-orient. Optional body: `{ "object_id": 0 }`.
 
+### `GET /v1/presets?type=process|filament|printer`
+
+Lists presets for one type. Each item has `name`, `group` (`system`, `user`, or `ai`), `compatible`, and `selected`. Filament items also include `selected_slots`.
+
+AI presets are normal user presets stored in the user preset folder, marked with `ai_preset = 1` in the preset `.info` file. The dropdowns show them in a section labelled **AI presets** at the very bottom, below User presets and System presets.
+
+### `POST /v1/presets/select`
+
+Switches the active preset the same way the GUI dropdown does, and refreshes the on-screen combo boxes.
+
+```json
+{ "type": "filament", "name": "Generic PLA", "slot": 2 }
+```
+
+`slot` is required for filament presets and is 1 to 4. Unsaved edits on that preset tab are discarded so the request cannot hang on a save dialog.
+
+### `POST /v1/presets/save`
+
+Saves the current edited settings as a preset, like the GUI save button, and selects it.
+
+```json
+{ "type": "process", "name": "My AI process", "group": "ai", "overwrite": false }
+```
+
+`group` is `user` or `ai`. System presets cannot be overwritten.
+
+### `DELETE /v1/presets/{type}/{name}`
+
+Deletes a preset only when its group is `ai`. User and system presets are rejected. URL-encode the name if it contains spaces.
+
+### `POST /v1/view`
+
+Switches the main tab.
+
+```json
+{ "tab": "preview" }
+```
+
+`tab` is `prepare` or `preview`.
+
+### `GET /v1/preview/layers`
+
+Switches to Preview if needed and returns the vertical layer slider state. Layer indexes are 0-based.
+
+```json
+{
+  "ok": true,
+  "layer_count": 120,
+  "current_top": 119,
+  "current_bottom": 0,
+  "current_top_z_mm": 24.0,
+  "current_bottom_z_mm": 0.2,
+  "z_heights": [0.2, 0.4]
+}
+```
+
+### `POST /v1/preview/layer`
+
+Switches to Preview and moves the layer slider so the on-screen preview shows that range.
+
+```json
+{ "top": 40, "bottom": 0 }
+```
+
+Or jump to the closest layer for a height:
+
+```json
+{ "z_mm": 8.2 }
+```
+
+If `bottom` is omitted, the current bottom stays in place. `bottom` cannot be above `top`.
+
+### `GET /v1/preview/screenshot`
+
+Switches to Preview, redraws the current canvas, and returns a PNG of what is shown. The default response body is the PNG (`Content-Type: image/png`). Pass `?format=json` to get JSON with `png_base64`, `width`, and `height` instead.
+
 ### `GET /v1/supports`
 
-Reads support settings such as `enable_support`, `support_type`, `support_threshold_angle`, and `support_on_build_plate_only`.
+Reads support settings such as `enable_support`, `support_type`, `support_threshold_angle`, `support_on_build_plate_only`, and `support_critical_regions_only`.
 
 ### `POST /v1/supports`
 
@@ -205,9 +281,12 @@ Reads support settings such as `enable_support`, `support_type`, `support_thresh
   "enable_support": true,
   "support_type": "tree(auto)",
   "support_threshold_angle": 30,
-  "support_on_build_plate_only": false
+  "support_on_build_plate_only": false,
+  "support_critical_regions_only": true
 }
 ```
+
+Setting changes go through the Process tab: the edited preset is marked modified, and the Process widgets refresh so the on-screen controls match. If a key has no effect under the current settings, the response still succeeds and includes a `warnings` list. For example, `support_critical_regions_only` only applies to `tree(auto)` supports.
 
 ### `GET /v1/settings`
 
@@ -224,7 +303,7 @@ Reads the process-setting allowlist: layer height, infill, walls, brim, and the 
 }
 ```
 
-Keys outside the allowlist are rejected. Use `/v1/config` for other known keys.
+Keys outside the allowlist are rejected. Use `/v1/config` for other known keys. The allowlist includes `support_critical_regions_only`. A successful write can include `warnings` when a key is hidden or unused under the current settings.
 
 ### `GET /v1/config/{key}`
 
@@ -243,17 +322,17 @@ POST /v1/config/layer_height
 { "value": 0.16 }
 ```
 
-Unknown keys, invalid enum values, and out-of-range numbers are rejected.
+Unknown keys, invalid enum values, and out-of-range numbers are rejected. Like `/v1/settings`, a successful write refreshes the Process tab and may return `warnings`.
 
 ### `POST /v1/slice`
 
 Slices the current plate. By default the request waits until slicing finishes.
 
 ```json
-{ "plate": 0, "all_plates": false, "wait": true, "timeout_sec": 1800 }
+{ "plate": 0, "all_plates": false, "wait": true, "timeout_sec": 1800, "show_preview": true }
 ```
 
-Set `"all_plates": true` to slice every plate in order. Set `"wait": false` to return immediately and poll `GET /v1/slice`.
+The slice uses the same setup as the GUI Slice button, then switches to Preview unless `"show_preview": false`. Set `"all_plates": true` to slice every plate in order. Set `"wait": false` to return immediately and poll `GET /v1/slice`.
 
 ### `GET /v1/slice`
 

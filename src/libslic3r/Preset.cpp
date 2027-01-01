@@ -566,6 +566,10 @@ void Preset::load_info(const std::string& file)
                 std::string time = v.second.get_value<std::string>();
                 this->updated_time = std::atoll(time.c_str());
             }
+            else if (v.first.compare("ai_preset") == 0) {
+                const std::string flag = v.second.get_value<std::string>();
+                this->is_ai_preset = (flag == "1" || flag == "true");
+            }
         }
     }
     catch (...) {
@@ -603,6 +607,7 @@ void Preset::save_info(std::string file)
     c << "setting_id" << " = " << this->setting_id << std::endl;
     c << "base_id" << " = " << this->base_id << std::endl;
     c << "updated_time" << " = " << std::to_string(this->updated_time) << std::endl;
+    c << "ai_preset" << " = " << (this->is_ai_preset ? "1" : "0") << std::endl;
     c.close();
 }
 
@@ -2575,6 +2580,8 @@ void PresetCollection::save_current_preset(const std::string &new_name, bool det
         preset.is_system   = false;
         preset.is_external = false;
         preset.is_project_embedded = save_to_project;
+        // A newly saved preset is a normal user preset. The AI control API marks its own saves afterwards.
+        preset.is_ai_preset = false;
         preset.file        = this->path_for_preset(preset);
         // The newly saved preset will be activated -> make it visible.
         preset.is_visible  = true;

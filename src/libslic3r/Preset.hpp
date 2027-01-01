@@ -213,6 +213,8 @@ public:
 
     //BBS: add type for project-embedded
     bool                is_project_embedded = false;
+    // User preset created by the local AI control API. Shown in the AI presets dropdown section.
+    bool                is_ai_preset = false;
     ConfigSubstitutions *loading_substitutions{nullptr};
     bool                is_user() const { return ! this->is_default && ! this->is_system && ! this->is_project_embedded; }
     //bool                is_user() const { return ! this->is_default && ! this->is_system; }
