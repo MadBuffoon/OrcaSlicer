@@ -1386,21 +1386,69 @@ json print_summary_json()
     return summary;
 }
 
-std::string resolve_gateway_device(const std::string &wanted)
+struct GatewayDeviceRef
 {
+    std::string id;
+    std::string name;
+    std::string ip;
+};
+
+GatewayDeviceRef find_gateway_device(const std::string &wanted)
+{
+    GatewayDeviceRef found;
+    found.id = wanted;
     if (wanted.empty())
-        return {};
+        return found;
     const json devices = gateway_device_list();
     for (const auto &item : devices) {
-        if (item.value("id", std::string{}) == wanted || item.value("name", std::string{}) == wanted)
-            return item.value("id", std::string{});
+        if (item.value("id", std::string{}) == wanted || item.value("name", std::string{}) == wanted) {
+            found.id = item.value("id", wanted);
+            found.name = item.value("name", std::string{});
+            found.ip = item.value("ip", std::string{});
+            break;
+        }
     }
-    return wanted;
+    if (found.ip.empty()) {
+        if (DeviceManager *mgr = wxGetApp().getDeviceManager()) {
+            MachineObject *obj = mgr->get_my_machine(found.id);
+            if (obj == nullptr) {
+                for (auto &kv : mgr->get_my_machine_list()) {
+                    if (kv.second != nullptr && (kv.second->dev_id == found.id || kv.second->dev_name == wanted)) {
+                        obj = kv.second;
+                        break;
+                    }
+                }
+            }
+            if (obj != nullptr) {
+                if (found.name.empty())
+                    found.name = obj->dev_name;
+                found.ip = obj->dev_ip;
+            }
+        }
+    }
+    return found;
 }
 
-json connect_gateway_device(const std::string &wanted, int timeout_sec)
+std::string resolve_gateway_device(const std::string &wanted)
 {
-    const std::string id = resolve_gateway_device(wanted);
+    return find_gateway_device(wanted).id;
+}
+
+std::string normalize_connect_type(const std::string &type)
+{
+    if (type.empty())
+        return {};
+    if (boost::iequals(type, "LAN"))
+        return "LAN";
+    if (boost::iequals(type, "WAN"))
+        return "WAN";
+    throw ApiError(400, "type must be LAN or WAN");
+}
+
+json connect_gateway_device(const std::string &wanted, int timeout_sec, const std::string &type_override = {})
+{
+    const GatewayDeviceRef device = find_gateway_device(wanted);
+    const std::string id = device.id;
     if (id.empty())
         throw ApiError(400, "Need a device name or id");
     auto service = wxGetApp().gateway_service();
@@ -1413,9 +1461,21 @@ json connect_gateway_device(const std::string &wanted, int timeout_sec)
     const auto current = service->request_sync("query.device.current", json::object(), std::chrono::milliseconds(3000));
     const std::string current_sn = current.error ? std::string{} : json_text(current.value, {"sn", "deviceSn", "serial_number"});
     if (!(wxGetApp().gateway_device_connected() && current_sn == id)) {
-        auto connected = service->request_sync("action.device.connect", json{{"sn", id}}, std::chrono::milliseconds(8000));
-        if (connected.error)
-            connected = service->request_sync("action.device.connect", json{{"deviceSn", id}}, std::chrono::milliseconds(8000));
+        // Device-tab connect uses link_mode lan/wan plus sn, and ip when the
+        // printer is on the LAN. The gateway RPC also requires type LAN|WAN.
+        std::string type = normalize_connect_type(type_override);
+        if (type.empty())
+            type = device.ip.empty() ? "WAN" : "LAN";
+        json params = {
+            {"sn", id},
+            {"type", type},
+            {"link_mode", type == "LAN" ? "lan" : "wan"},
+        };
+        if (!device.ip.empty())
+            params["ip"] = device.ip;
+        if (!device.name.empty())
+            params["name"] = device.name;
+        const auto connected = service->request_sync("action.device.connect", params, std::chrono::milliseconds(8000));
         if (connected.error)
             throw ApiError(502, "Could not connect the printer: " + connected.error.message);
     }
@@ -1449,7 +1509,9 @@ json handle_device_select(const json &body)
         wanted = body.value("name", std::string{});
     if (wanted.empty())
         throw ApiError(400, "Need name, id, or sn");
-    return connect_gateway_device(wanted, body.value("timeout_sec", 20));
+    if (body.contains("type") && !body["type"].is_string())
+        throw ApiError(400, "type must be LAN or WAN");
+    return connect_gateway_device(wanted, body.value("timeout_sec", 20), body.value("type", std::string{}));
 }
 
 bool g_camera_on = false;
@@ -2695,7 +2757,9 @@ json dispatch_on_main(const std::string &method, const std::string &target, cons
     if (method == "POST" && path == "/v1/devices/select")
         return handle_device_select(payload);
     if (method == "POST" && parts.size() == 4 && parts[1] == "devices" && parts[3] == "connect")
-        return connect_gateway_device(parts[2], payload.value("timeout_sec", 20));
+        if (payload.contains("type") && !payload["type"].is_string())
+            throw ApiError(400, "type must be LAN or WAN");
+        return connect_gateway_device(parts[2], payload.value("timeout_sec", 20), payload.value("type", std::string{}));
     if (method == "GET" && path == "/v1/camera")
         return camera_state_json();
     if (method == "POST" && path == "/v1/camera") {

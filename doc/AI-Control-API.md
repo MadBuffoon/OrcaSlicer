@@ -462,11 +462,17 @@ Selects a printer the same way as clicking it in the Device tab, switches the GU
 { "name": "ForHead" }
 ```
 
-`id` or `sn` can be used instead of `name`. Optional `timeout_sec` defaults to 20.
+`id` or `sn` can be used instead of `name`. Optional `timeout_sec` defaults to 20. Optional `type` is `LAN` or `WAN`.
+
+The connect call sends the same gateway fields as a Device-tab click: `sn`, `type`, and `link_mode`. `type` is `LAN` when an IP is known and `WAN` when the printer is cloud-bound with no IP. `ip` is included when it is known.
+
+```json
+{ "name": "ForHead", "type": "WAN" }
+```
 
 ### `POST /v1/devices/{id}/connect`
 
-Same as select, using the device id or serial number from the path.
+Same as select, using the device id or serial number from the path. The body may include `type` and `timeout_sec`.
 
 ### `GET /v1/camera`
 
