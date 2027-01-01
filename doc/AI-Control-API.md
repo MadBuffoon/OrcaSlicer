@@ -44,7 +44,7 @@ http://127.0.0.1:13640
 
 All bodies are JSON. Successful responses include `"ok": true`. Failures include `"ok": false` and an `"error"` string.
 
-GUI and model actions run on the wx main thread.
+GUI and model actions run on the wx main thread. If a modal dialog is open, the API returns the dialog instead of hanging behind it.
 
 ## Safety: never start a print unless the bed is confirmed clear
 
@@ -89,10 +89,28 @@ curl -s http://127.0.0.1:13640/v1/status -H "X-AI-Control-Token: $TOKEN"
 Opens a local `.3mf`, `.stl`, `.step`, `.stp`, or `.obj` file.
 
 ```json
-{ "path": "C:\\models\\cube.3mf", "replace": true }
+{ "path": "C:\\models\\cube.3mf", "replace": true, "on_unsaved": "ask" }
 ```
 
 `replace` defaults to `true` and starts a new project first.
+
+`on_unsaved` defaults to `ask`. If the current project or presets have unsaved changes, `ask` does not open the file and does not wait on the dialog. It returns HTTP 409 with `blocked_by_dialog` and the dialog contents, including the unsaved-changes table when presets are modified. `discard` drops those unsaved changes and opens the file. `save` saves the current project first, then opens the file. Preset changes still need a GUI save, or `discard`.
+
+### `GET /v1/dialogs`
+
+Lists modal dialogs that are open. Each dialog has `id`, `content_hash`, `title`, `messages`, `tables`, `checkboxes`, and `buttons`. An unsaved-changes table uses rows of `{group, setting, old_value, new_value}`.
+
+If a modal is open, other API calls return promptly with HTTP 409 and `blocked_by_dialog` instead of waiting behind the dialog.
+
+### `POST /v1/dialogs/{id}/respond`
+
+Clicks one button, but only after that dialog was read with `GET /v1/dialogs`.
+
+```json
+{ "button": "Discard", "content_hash": "hash-from-get" }
+```
+
+The `content_hash` must match the dialog that was read. Dialogs about sending or starting a print are reported and never clicked. This endpoint never starts a print.
 
 ### `POST /v1/project/save`
 

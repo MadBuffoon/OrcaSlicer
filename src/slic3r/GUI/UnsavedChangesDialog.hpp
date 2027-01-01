@@ -315,7 +315,8 @@ public:
         }
     };
 public:
-    int getUpdateItemCount() { return m_presetitems.size(); }  
+    int getUpdateItemCount() { return m_presetitems.size(); }
+    const std::vector<PresetItem> &preset_items() const { return m_presetitems; }
 
 private:
     std::vector<PresetItem> m_presetitems;

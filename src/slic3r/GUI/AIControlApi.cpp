@@ -15,6 +15,10 @@
 #include "GLCanvas3D.hpp"
 #include "GCodeViewer.hpp"
 #include "IMSlider.hpp"
+#include "GUI_Utils.hpp"
+#include "UnsavedChangesDialog.hpp"
+#include "Widgets/Button.hpp"
+#include "Widgets/CheckBox.hpp"
 
 #include "libslic3r/AppConfig.hpp"
 #include "libslic3r/PresetBundle.hpp"
@@ -48,6 +52,14 @@
 #include <wx/bitmap.h>
 #include <wx/mstream.h>
 #include <wx/glcanvas.h>
+#include <wx/dialog.h>
+#include <wx/button.h>
+#include <wx/checkbox.h>
+#include <wx/stattext.h>
+#include <wx/timer.h>
+#include <wx/toplevel.h>
+#include <cstdint>
+#include <map>
 
 #include <GL/glew.h>
 
@@ -122,12 +134,24 @@ const std::unordered_set<std::string> kAllowlistKeys = {
 struct ApiError : public std::runtime_error
 {
     int status;
+    json extra;
     explicit ApiError(int status_, const std::string &msg) : std::runtime_error(msg), status(status_) {}
+    ApiError(int status_, const std::string &msg, json extra_) : std::runtime_error(msg), status(status_), extra(std::move(extra_)) {}
 };
 
 json error_json(const std::string &msg)
 {
     return json{{"ok", false}, {"error", msg}};
+}
+
+json error_json(const ApiError &error)
+{
+    json body = error_json(error.what());
+    if (error.extra.is_object()) {
+        for (auto it = error.extra.begin(); it != error.extra.end(); ++it)
+            body[it.key()] = it.value();
+    }
+    return body;
 }
 
 json ok_json(json extra = json::object())
@@ -630,6 +654,11 @@ json handle_status()
     });
 }
 
+json predicted_open_dialog(Plater *plater);
+void discard_unsaved_for_open(Plater *plater);
+void save_unsaved_for_open(Plater *plater);
+void throw_if_blocked_by_dialog();
+
 json handle_open(const json &body)
 {
     if (!body.contains("path") || !body["path"].is_string())
@@ -641,6 +670,19 @@ json handle_open(const json &body)
         throw ApiError(404, "File not found: " + path);
 
     Plater *plater = require_plater();
+    throw_if_blocked_by_dialog();
+    const std::string on_unsaved = body.value("on_unsaved", std::string("ask"));
+    if (on_unsaved != "ask" && on_unsaved != "discard" && on_unsaved != "save")
+        throw ApiError(400, "on_unsaved must be ask, discard, or save");
+    if (on_unsaved == "ask") {
+        json pending = predicted_open_dialog(plater);
+        if (!pending.is_null() && pending.is_object())
+            throw ApiError(409, "Opening this project would ask about unsaved changes.", json{{"blocked_by_dialog", true}, {"dialog", pending}});
+    } else if (on_unsaved == "discard") {
+        discard_unsaved_for_open(plater);
+    } else {
+        save_unsaved_for_open(plater);
+    }
     const std::string ext = boost::algorithm::to_lower_copy(boost::filesystem::path(path).extension().string());
     const bool replace = body.value("replace", true);
     if (replace)
@@ -1467,6 +1509,312 @@ void start_slice_like_gui(Plater *plater, bool all_plates)
         throw ApiError(500, "Slicing did not start");
 }
 
+std::mutex g_dialog_mutex;
+json g_dialog_snapshot = json::array();
+std::atomic<bool> g_modal_showing{false};
+std::map<std::string, std::string> g_dialog_reads;
+
+std::string fnv1a_hex(const std::string &text)
+{
+    unsigned long long hash = 14695981039346656037ull;
+    for (unsigned char c : text) {
+        hash ^= c;
+        hash *= 1099511628211ull;
+    }
+    std::ostringstream out;
+    out << std::hex << hash;
+    return out.str();
+}
+
+bool text_is_print_related(const std::string &text)
+{
+    const std::string lower = boost::algorithm::to_lower_copy(text);
+    return lower.find("print") != std::string::npos ||
+           lower.find("bed is clear") != std::string::npos ||
+           lower.find("send g-code") != std::string::npos ||
+           lower.find("send gcode") != std::string::npos;
+}
+
+void collect_dialog_widgets(wxWindow *window, json &messages, json &buttons, json &checkboxes)
+{
+    if (window == nullptr)
+        return;
+    if (auto *text = dynamic_cast<wxStaticText *>(window)) {
+        const std::string label = into_u8(text->GetLabel());
+        if (!label.empty())
+            messages.push_back(label);
+    } else if (auto *button = dynamic_cast<wxButton *>(window)) {
+        const std::string label = into_u8(button->GetLabel());
+        if (!label.empty())
+            buttons.push_back(label);
+    } else if (dynamic_cast<Button *>(window) != nullptr) {
+        const std::string label = into_u8(window->GetLabel());
+        if (!label.empty())
+            buttons.push_back(label);
+    } else if (auto *check = dynamic_cast<wxCheckBox *>(window)) {
+        checkboxes.push_back({{"label", into_u8(check->GetLabel())}, {"checked", check->GetValue()}});
+    } else if (auto *toggle = dynamic_cast<wxBitmapToggleButton *>(window)) {
+        std::string label = into_u8(toggle->GetLabel());
+        if (label.empty())
+            label = "Remember my choice";
+        checkboxes.push_back({{"label", label}, {"checked", toggle->GetValue()}});
+    }
+    for (wxWindow *child : window->GetChildren())
+        collect_dialog_widgets(child, messages, buttons, checkboxes);
+}
+
+wxWindow *find_dialog_button(wxWindow *window, const std::string &wanted)
+{
+    if (window == nullptr)
+        return nullptr;
+    const std::string label = into_u8(window->GetLabel());
+    if (!label.empty() && boost::algorithm::iequals(label, wanted) &&
+        (dynamic_cast<wxButton *>(window) != nullptr || dynamic_cast<Button *>(window) != nullptr))
+        return window;
+    for (wxWindow *child : window->GetChildren()) {
+        if (wxWindow *found = find_dialog_button(child, wanted))
+            return found;
+    }
+    return nullptr;
+}
+
+json describe_dialog(wxDialog *dialog)
+{
+    json messages = json::array();
+    json buttons = json::array();
+    json checkboxes = json::array();
+    json tables = json::array();
+    collect_dialog_widgets(dialog, messages, buttons, checkboxes);
+    if (auto *unsaved = dynamic_cast<UnsavedChangesDialog *>(dialog)) {
+        json rows = json::array();
+        for (const PresetItem &item : unsaved->preset_items()) {
+            rows.push_back({
+                {"group", into_u8(item.group_name.empty() ? item.category_name : item.group_name)},
+                {"setting", into_u8(item.option_name)},
+                {"old_value", into_u8(item.old_value)},
+                {"new_value", into_u8(item.new_value)},
+            });
+        }
+        tables.push_back({{"name", "unsaved_changes"}, {"rows", rows}});
+    }
+    const std::string id = std::to_string(reinterpret_cast<uintptr_t>(dialog));
+    json described = {
+        {"id", id},
+        {"title", into_u8(dialog->GetTitle())},
+        {"messages", messages},
+        {"tables", tables},
+        {"checkboxes", checkboxes},
+        {"buttons", buttons},
+    };
+    described["content_hash"] = fnv1a_hex(described.dump());
+    std::string blob = described.value("title", std::string{});
+    for (const auto &message : messages)
+        blob += " " + message.get<std::string>();
+    described["print_related"] = text_is_print_related(blob);
+    described["respond_allowed"] = !described.value("print_related", false);
+    return described;
+}
+
+void refresh_dialog_snapshot()
+{
+    json dialogs = json::array();
+    bool modal = any_modal_dialog_showing();
+    for (wxWindowList::compatibility_iterator node = wxTopLevelWindows.GetFirst(); node; node = node->GetNext()) {
+        wxDialog *dialog = dynamic_cast<wxDialog *>(node->GetData());
+        if (dialog == nullptr || !dialog->IsShown())
+            continue;
+        if (!dialog->IsModal() && !modal)
+            continue;
+        if (dialog->IsModal() || modal)
+            dialogs.push_back(describe_dialog(dialog));
+    }
+    if (wxDialog *top = top_active_modal_dialog()) {
+        bool listed = false;
+        const std::string id = std::to_string(reinterpret_cast<uintptr_t>(top));
+        for (const auto &item : dialogs) {
+            if (item.value("id", std::string{}) == id)
+                listed = true;
+        }
+        if (!listed)
+            dialogs.push_back(describe_dialog(top));
+        modal = true;
+    }
+    std::lock_guard<std::mutex> lock(g_dialog_mutex);
+    g_dialog_snapshot = dialogs;
+    g_modal_showing = modal || !dialogs.empty();
+}
+
+json dialog_snapshot()
+{
+    std::lock_guard<std::mutex> lock(g_dialog_mutex);
+    return g_dialog_snapshot;
+}
+
+json blocked_by_dialog_payload()
+{
+    json dialogs = dialog_snapshot();
+    json first = dialogs.empty() ? json::object() : dialogs.front();
+    return json{{"blocked_by_dialog", true}, {"dialog", first}, {"dialogs", dialogs}};
+}
+
+void throw_if_blocked_by_dialog()
+{
+    if (!g_modal_showing.load())
+        return;
+    throw ApiError(409, "A modal dialog is open. Read GET /v1/dialogs and answer it before continuing.", blocked_by_dialog_payload());
+}
+
+json list_dialogs_json_from_snapshot()
+{
+    json dialogs = dialog_snapshot();
+    {
+        std::lock_guard<std::mutex> lock(g_dialog_mutex);
+        for (const auto &dialog : dialogs)
+            g_dialog_reads[dialog.value("id", std::string{})] = dialog.value("content_hash", std::string{});
+    }
+    return ok_json({{"dialogs", dialogs}});
+}
+
+json list_dialogs_json()
+{
+    refresh_dialog_snapshot();
+    return list_dialogs_json_from_snapshot();
+}
+
+json respond_dialog_json(const std::string &id, const json &body)
+{
+    if (!body.contains("button") || !body["button"].is_string())
+        throw ApiError(400, "Need string field 'button'");
+    if (!body.contains("content_hash") || !body["content_hash"].is_string())
+        throw ApiError(400, "Need content_hash from GET /v1/dialogs");
+    refresh_dialog_snapshot();
+    wxDialog *target = nullptr;
+    for (wxWindowList::compatibility_iterator node = wxTopLevelWindows.GetFirst(); node; node = node->GetNext()) {
+        wxDialog *dialog = dynamic_cast<wxDialog *>(node->GetData());
+        if (dialog != nullptr && std::to_string(reinterpret_cast<uintptr_t>(dialog)) == id) {
+            target = dialog;
+            break;
+        }
+    }
+    if (target == nullptr)
+        throw ApiError(404, "No open dialog with that id");
+    json described = describe_dialog(target);
+    if (described.value("print_related", false))
+        throw ApiError(403, "This dialog is related to sending or starting a print. The API will not click it.", {{"dialog", described}});
+    const std::string hash = body["content_hash"].get<std::string>();
+    if (hash != described.value("content_hash", std::string{}))
+        throw ApiError(409, "content_hash does not match the current dialog. Read GET /v1/dialogs again.");
+    {
+        std::lock_guard<std::mutex> lock(g_dialog_mutex);
+        auto it = g_dialog_reads.find(id);
+        if (it == g_dialog_reads.end() || it->second != hash)
+            throw ApiError(409, "Read GET /v1/dialogs before responding to this dialog.");
+    }
+    if (body.contains("checkbox") && body["checkbox"].is_boolean()) {
+        const bool checked = body["checkbox"].get<bool>();
+        std::function<void(wxWindow *)> set_checks = [&](wxWindow *window) {
+            if (auto *check = dynamic_cast<wxCheckBox *>(window))
+                check->SetValue(checked);
+            else if (auto *toggle = dynamic_cast<wxBitmapToggleButton *>(window))
+                toggle->SetValue(checked);
+            for (wxWindow *child : window->GetChildren())
+                set_checks(child);
+        };
+        set_checks(target);
+    }
+    const std::string button = body["button"].get<std::string>();
+    wxWindow *found = find_dialog_button(target, button);
+    if (found == nullptr)
+        throw ApiError(404, "No button labelled: " + button);
+    if (auto *custom = dynamic_cast<Button *>(found)) {
+        custom->sendButtonEvent();
+    } else {
+        wxCommandEvent event(wxEVT_BUTTON, found->GetId());
+        event.SetEventObject(found);
+        found->GetEventHandler()->ProcessEvent(event);
+    }
+    refresh_dialog_snapshot();
+    return ok_json({{"clicked", button}, {"id", id}});
+}
+
+json unsaved_preset_rows()
+{
+    json rows = json::array();
+    if (wxGetApp().preset_bundle == nullptr)
+        return rows;
+    PrinterTechnology tech = wxGetApp().preset_bundle->printers.get_edited_preset().printer_technology();
+    for (Tab *tab : wxGetApp().tabs_list) {
+        if (tab == nullptr || !tab->supports_printer_technology(tech) || !tab->current_preset_is_dirty())
+            continue;
+        PresetCollection *presets = tab->get_presets();
+        if (presets == nullptr)
+            continue;
+        for (const std::string &key : presets->current_dirty_options()) {
+            rows.push_back({
+                {"group", presets->get_edited_preset().name},
+                {"setting", key},
+                {"old_value", presets->get_selected_preset().config.has(key) ? presets->get_selected_preset().config.opt_serialize(key) : ""},
+                {"new_value", presets->get_edited_preset().config.has(key) ? presets->get_edited_preset().config.opt_serialize(key) : ""},
+            });
+        }
+    }
+    return rows;
+}
+
+json predicted_open_dialog(Plater *plater)
+{
+    const bool project_dirty = !plater->up_to_date(false, false);
+    const bool presets_dirty = wxGetApp().has_current_preset_changes();
+    if (!project_dirty && !presets_dirty)
+        return json();
+    json dialog = {
+        {"id", "pending-open"},
+        {"title", project_dirty ? "Snapmaker Orca - Save" : "Load project"},
+        {"messages", json::array()},
+        {"tables", json::array()},
+        {"checkboxes", json::array({{{"label", "Remember my choice"}, {"checked", false}}})},
+        {"buttons", json::array()},
+        {"print_related", false},
+        {"respond_allowed", false},
+        {"pending", true},
+    };
+    if (project_dirty) {
+        dialog["messages"].push_back("The current project has unsaved changes, save it before continue?");
+        dialog["buttons"] = json::array({"Yes", "No", "Cancel"});
+    }
+    if (presets_dirty) {
+        dialog["messages"].push_back("Some presets are modified.");
+        dialog["tables"].push_back({{"name", "unsaved_changes"}, {"rows", unsaved_preset_rows()}});
+        dialog["buttons"] = json::array({"Discard", "Save"});
+    }
+    dialog["content_hash"] = fnv1a_hex(dialog.dump());
+    return dialog;
+}
+
+void discard_unsaved_for_open(Plater *plater)
+{
+    for (Tab *tab : wxGetApp().tabs_list) {
+        if (tab != nullptr && tab->current_preset_is_dirty() && tab->get_presets() != nullptr)
+            tab->get_presets()->discard_current_changes();
+    }
+    plater->up_to_date(true, false);
+}
+
+void save_unsaved_for_open(Plater *plater)
+{
+    if (!plater->up_to_date(false, false)) {
+        if (plater->get_project_filename(".3mf").empty())
+            throw ApiError(409, "The project has unsaved changes and no filename. Save it first, or pass on_unsaved=discard.");
+        const int saved = plater->save_project(false);
+        if (saved == wxID_CANCEL || saved == wxID_NO || !plater->up_to_date(false, false))
+            throw ApiError(409, "Could not save the current project");
+    }
+    for (Tab *tab : wxGetApp().tabs_list) {
+        if (tab != nullptr && tab->current_preset_is_dirty())
+            throw ApiError(409, "Preset changes are still unsaved. Save those presets in the GUI, or pass on_unsaved=discard.");
+    }
+}
+
 json dispatch_on_main(const std::string &method, const std::string &target, const std::string &body)
 {
     const std::string path = path_only(target);
@@ -1478,6 +1826,14 @@ json dispatch_on_main(const std::string &method, const std::string &target, cons
 
     if (method == "GET" && (path == "/v1/status" || path == "/v1"))
         return handle_status();
+
+    if (method == "GET" && path == "/v1/dialogs")
+        return list_dialogs_json();
+    if (method == "POST" && parts.size() == 4 && parts[1] == "dialogs" && parts[3] == "respond")
+        return respond_dialog_json(parts[2], payload);
+
+    if (method != "GET")
+        throw_if_blocked_by_dialog();
 
     if (method == "POST" && path == "/v1/project/open")
         return handle_open(payload);
@@ -1678,10 +2034,19 @@ json dispatch_on_main(const std::string &method, const std::string &target, cons
     throw ApiError(404, "Unknown endpoint: " + method + " " + path);
 }
 
+bool dialog_endpoint(const std::string &method, const std::string &target)
+{
+    const std::string path = path_only(target);
+    return path == "/v1/dialogs" || (path.find("/v1/dialogs/") == 0 && method == "POST");
+}
+
 json run_on_main_thread(const std::string &method, const std::string &target, const std::string &body)
 {
     if (wxTheApp == nullptr)
         throw ApiError(503, "The application is not running");
+
+    if (!dialog_endpoint(method, target) && g_modal_showing.load())
+        throw ApiError(409, "A modal dialog is open. Read GET /v1/dialogs and answer it before continuing.", blocked_by_dialog_payload());
 
     if (wxThread::IsMain())
         return dispatch_on_main(method, target, body);
@@ -1699,9 +2064,17 @@ json run_on_main_thread(const std::string &method, const std::string &target, co
         }
     });
 
-    if (future.wait_for(std::chrono::milliseconds(kMainThreadWaitMs)) != std::future_status::ready)
-        throw ApiError(504, "Timed out waiting for the slicer main thread");
-    return future.get();
+    const bool dialog_get = method == "GET" && path_only(target) == "/v1/dialogs";
+    const bool dialog_respond = method == "POST" && path_only(target).find("/v1/dialogs/") == 0;
+    const int wait_ms = dialog_get ? 800 : (dialog_respond ? 3000 : kMainThreadWaitMs);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(wait_ms);
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (future.wait_for(std::chrono::milliseconds(200)) == std::future_status::ready)
+            return future.get();
+        if (!dialog_endpoint(method, target) && g_modal_showing.load())
+            throw ApiError(409, "A modal dialog is open. Read GET /v1/dialogs and answer it before continuing.", blocked_by_dialog_payload());
+    }
+    throw ApiError(504, "Timed out waiting for the slicer main thread");
 }
 
 json poll_slice_status()
@@ -1778,6 +2151,19 @@ std::string base64_decode(const std::string &encoded)
 
 } // namespace
 
+class DialogWatchTimer : public wxEvtHandler
+{
+public:
+    wxTimer timer;
+    DialogWatchTimer() : timer(this)
+    {
+        Bind(wxEVT_TIMER, [this](wxTimerEvent &) { refresh_dialog_snapshot(); });
+        timer.Start(250);
+        refresh_dialog_snapshot();
+    }
+    ~DialogWatchTimer() override { timer.Stop(); }
+};
+
 struct AIControlApi::Impl
 {
     std::atomic<bool> running{false};
@@ -1787,6 +2173,7 @@ struct AIControlApi::Impl
     net::io_context   ioc;
     std::unique_ptr<tcp::acceptor> acceptor;
     std::thread       thread;
+    std::unique_ptr<DialogWatchTimer> dialog_watch;
 
     void serve_client(tcp::socket socket)
     {
@@ -1814,7 +2201,16 @@ struct AIControlApi::Impl
             } else {
                 const std::string method = std::string(req.method_string());
                 const std::string target = std::string(req.target());
-                json result = run_on_main_thread(method, target, req.body());
+                json result;
+                if (method == "GET" && path_only(target) == "/v1/dialogs") {
+                    try {
+                        result = run_on_main_thread(method, target, req.body());
+                    } catch (const ApiError &) {
+                        result = list_dialogs_json_from_snapshot();
+                    }
+                } else {
+                    result = run_on_main_thread(method, target, req.body());
+                }
                 if (method == "POST" && path_only(target) == "/v1/slice")
                     result = finish_slice_request(parse_body(req.body()), result);
                 if (method == "GET" && path_only(target) == "/v1/preview/screenshot" &&
@@ -1825,7 +2221,7 @@ struct AIControlApi::Impl
                 }
             }
         } catch (const ApiError &e) {
-            res = make_response(static_cast<http::status>(e.status), error_json(e.what()));
+            res = make_response(static_cast<http::status>(e.status), error_json(e));
         } catch (const std::exception &e) {
             res = make_response(http::status::internal_server_error, error_json(e.what()));
         }
@@ -1844,11 +2240,13 @@ struct AIControlApi::Impl
                 break;
             if (ec)
                 continue;
-            try {
-                serve_client(std::move(socket));
-            } catch (const std::exception &e) {
-                BOOST_LOG_TRIVIAL(error) << "AI control API client error: " << e.what();
-            }
+            std::thread([this, sock = std::move(socket)]() mutable {
+                try {
+                    serve_client(std::move(sock));
+                } catch (const std::exception &e) {
+                    BOOST_LOG_TRIVIAL(error) << "AI control API client error: " << e.what();
+                }
+            }).detach();
         }
     }
 };
@@ -1936,6 +2334,7 @@ bool AIControlApi::start(int port, const std::string &token)
     }
 
     m_impl->running = true;
+    m_impl->dialog_watch = std::make_unique<DialogWatchTimer>();
     m_impl->thread = std::thread([this]() { m_impl->loop(); });
     BOOST_LOG_TRIVIAL(info) << "AI control API listening on 127.0.0.1:" << port;
     return true;
@@ -1946,6 +2345,7 @@ void AIControlApi::stop()
     if (m_impl == nullptr)
         return;
     m_impl->running = false;
+    m_impl->dialog_watch.reset();
     if (m_impl->acceptor) {
         beast::error_code ec;
         m_impl->acceptor->close(ec);
