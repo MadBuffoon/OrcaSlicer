@@ -2668,6 +2668,8 @@ void save_unsaved_for_open(Plater *plater)
     }
 }
 
+json dispatch_on_main_impl(const std::string &method, const std::string &target, const std::string &body);
+
 json dispatch_on_main(const std::string &method, const std::string &target, const std::string &body)
 {
     try {
