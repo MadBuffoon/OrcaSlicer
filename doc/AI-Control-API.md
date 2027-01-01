@@ -499,13 +499,13 @@ Turns the camera stream on or off. This is the only printer-side change these en
 
 ### `GET /v1/devices/{id}/camera/snapshot`
 
-Turns the camera on if it was off, waits for the first JPEG frame, saves it, and turns the camera back off if it was off before. The frame URL comes from `camera.start_monitor` when the printer returns one. Otherwise the snapshot uses the printer IP from the connection, the gateway device list, or discovery. Encrypted frames are decrypted the same way the Device page does. Returns `snapshot_path` and `snapshot_time`. Optional `timeout` is 15 seconds.
+Turns the camera on if it was off, waits for the first JPEG frame, saves it, and turns the camera back off if it was off before. The frame URL comes from `camera.start_monitor` when the printer returns one. If that frame cannot be read, the snapshot also tries the LAN URL `http://<printer-ip>/server/files/camera/monitor.jpg`. Encrypted frames are decrypted the same way the Device page does: PBKDF2 key and IV from the printer serial plus the `pw` and hex `salt` returned by `camera.start_monitor`, then AES-256-CBC after skipping the first 16 bytes. A failed snapshot error includes the frame length, content type, first bytes, and which key source was tried. Returns `snapshot_path` and `snapshot_time`. Optional `timeout` is 15 seconds.
 
 ### `GET /v1/print/status`
 
 Optional query: `?device_id=...&auto_connect=1&snapshot=1`
 
-Returns a compact `summary` with filename, state, progress (`virtual_sdcard.progress`), `current_layer` / `total_layer`, `print_duration`, remaining time, `estimated_total` from the sliced plate when known, and temperatures. If the printer's remaining time is missing or longer than that estimate, remaining time is `estimated_total - print_duration`, or is computed from progress.
+Returns a compact `summary` with filename, state, progress (`virtual_sdcard.progress`), `current_layer` / `total_layer`, `print_duration`, remaining time, `estimated_total` when known, and temperatures. Remaining time is computed from the sliced estimate, the printer file metadata `estimated_time`, layer progress, or print progress. The printer's own remaining-time value is used only when none of those are available.
 
 `auto_connect=1` selects the last or only known printer when none is connected.
 

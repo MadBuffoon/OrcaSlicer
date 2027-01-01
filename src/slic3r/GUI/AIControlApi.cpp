@@ -1529,7 +1529,35 @@ json print_summary_json()
              (*objects)["print_stats"]["info"].contains("remaining_time"))
         summary["remaining_time"] = (*objects)["print_stats"]["info"]["remaining_time"];
 
-    const double estimated = sliced_estimated_seconds();
+    double estimated = sliced_estimated_seconds();
+    if (estimated <= 0.0 && stats != nullptr && stats->contains("estimated_time")) {
+        if ((*stats)["estimated_time"].is_string())
+            estimated = parse_duration_seconds((*stats)["estimated_time"].get<std::string>());
+        else
+            estimated = json_number((*stats)["estimated_time"]);
+    }
+    if (estimated <= 0.0 && summary.contains("filename") && summary["filename"].is_string()) {
+        const std::string filename = summary["filename"].get<std::string>();
+        if (!filename.empty()) {
+            if (auto service = wxGetApp().gateway_service()) {
+                try {
+                    const auto meta = service->request_sync("server.files.metadata", json{{"filename", filename}}, std::chrono::milliseconds(2000));
+                    if (!meta.error) {
+                        const json *payload = &meta.value;
+                        if (meta.value.contains("result") && meta.value["result"].is_object())
+                            payload = &meta.value["result"];
+                        if (payload->contains("estimated_time")) {
+                            if ((*payload)["estimated_time"].is_string())
+                                estimated = parse_duration_seconds((*payload)["estimated_time"].get<std::string>());
+                            else
+                                estimated = json_number((*payload)["estimated_time"]);
+                        }
+                    }
+                } catch (...) {
+                }
+            }
+        }
+    }
     if (estimated > 0.0)
         summary["estimated_total"] = estimated;
 
@@ -1537,22 +1565,17 @@ json print_summary_json()
     if (progress > 1.0 && progress <= 100.0)
         progress /= 100.0;
     const double elapsed = summary.contains("print_duration") ? json_number(summary["print_duration"]) : 0.0;
-    const bool have_remaining = summary.contains("remaining_time");
-    double remaining = have_remaining ? json_number(summary["remaining_time"]) : -1.0;
-    bool unreasonable = !have_remaining || remaining < 0.0;
-    if (!unreasonable && estimated > 0.0 && remaining > estimated + 60.0 && remaining > estimated * 1.15)
-        unreasonable = true;
-    if (!unreasonable && estimated <= 0.0 && progress > 0.005 && progress < 1.0 && elapsed > 0.0) {
-        const double guess = elapsed * (1.0 - progress) / progress;
-        if (remaining > guess * 3.0 && remaining > guess + 600.0)
-            unreasonable = true;
-    }
-    if (unreasonable) {
-        if (estimated > 0.0 && elapsed >= 0.0 && elapsed < estimated)
-            summary["remaining_time"] = estimated - elapsed;
-        else if (progress > 0.0 && progress < 1.0 && elapsed > 0.0)
-            summary["remaining_time"] = elapsed * (1.0 - progress) / progress;
-    }
+    const double current_layer = summary.contains("current_layer") ? json_number(summary["current_layer"]) : 0.0;
+    const double total_layer = summary.contains("total_layer") ? json_number(summary["total_layer"]) : 0.0;
+
+    // Prefer a computed remaining time. The printer's own remaining_time is often far off,
+    // especially when this launch has no sliced project loaded.
+    if (estimated > 0.0 && elapsed >= 0.0 && elapsed < estimated)
+        summary["remaining_time"] = estimated - elapsed;
+    else if (current_layer > 0.0 && total_layer > current_layer && elapsed > 0.0)
+        summary["remaining_time"] = elapsed * (total_layer - current_layer) / current_layer;
+    else if (progress > 0.0 && progress < 1.0 && elapsed > 0.0)
+        summary["remaining_time"] = elapsed * (1.0 - progress) / progress;
 
     json temps = json::object();
     auto add_temp = [&](const char *object_name, const char *label) {
@@ -1827,6 +1850,7 @@ json handle_device_select(const json &body)
 bool g_camera_on = false;
 std::string g_camera_url;
 std::string g_camera_salt;
+std::string g_camera_pw;
 int g_camera_iterations = 983;
 
 std::string camera_domain()
@@ -1839,19 +1863,24 @@ std::string camera_domain()
     return "lan";
 }
 
+std::string lan_camera_frame_url()
+{
+    const std::string ip = connected_device_ip();
+    if (ip.empty())
+        return {};
+    return "http://" + ip + "/server/files/camera/monitor.jpg";
+}
+
 std::string camera_frame_url()
 {
     if (!g_camera_url.empty()) {
         if (g_camera_url.rfind("http://", 0) == 0 || g_camera_url.rfind("https://", 0) == 0)
             return g_camera_url;
         const std::string ip = connected_device_ip();
-        if (!ip.empty() && !g_camera_url.empty() && g_camera_url.front() == '/')
+        if (!ip.empty() && g_camera_url.front() == '/')
             return "http://" + ip + g_camera_url;
     }
-    const std::string ip = connected_device_ip();
-    if (ip.empty())
-        return {};
-    return "http://" + ip + "/server/files/camera/monitor.jpg";
+    return lan_camera_frame_url();
 }
 
 bool jpeg_bytes(const std::string &bytes)
@@ -1880,77 +1909,120 @@ std::vector<unsigned char> decode_salt_bytes(const std::string &salt)
     return out;
 }
 
-bool decrypt_camera_frame(std::string &bytes, std::string &error)
+std::string hex_prefix(const std::string &bytes, size_t count)
 {
-    if (bytes.size() < 16) {
-        error = "Camera frame was too small to decrypt";
-        return false;
+    static const char *digits = "0123456789abcdef";
+    std::string out;
+    const size_t n = std::min(count, bytes.size());
+    for (size_t i = 0; i < n; ++i) {
+        const unsigned char c = static_cast<unsigned char>(bytes[i]);
+        if (i)
+            out.push_back(' ');
+        out.push_back(digits[c >> 4]);
+        out.push_back(digits[c & 0x0F]);
     }
-    const std::string sn = connected_device_sn();
-    if (sn.empty()) {
-        error = "Camera frame was encrypted and the printer serial number is not available";
-        return false;
-    }
+    return out;
+}
 
-    std::vector<unsigned char> salt;
-    size_t offset = 0;
-    static const char salted[] = "Salted__";
-    if (bytes.size() >= 16 && std::memcmp(bytes.data(), salted, 8) == 0) {
-        salt.assign(bytes.begin() + 8, bytes.begin() + 16);
-        offset = 16;
-    } else if (!g_camera_salt.empty()) {
-        salt = decode_salt_bytes(g_camera_salt);
+bool find_jpeg(std::string &bytes)
+{
+    if (jpeg_bytes(bytes))
+        return true;
+    const size_t limit = std::min(bytes.size(), static_cast<size_t>(4096));
+    for (size_t i = 1; i + 1 < limit; ++i) {
+        if (static_cast<unsigned char>(bytes[i]) == 0xFF && static_cast<unsigned char>(bytes[i + 1]) == 0xD8) {
+            bytes.erase(0, i);
+            return true;
+        }
     }
-    if (salt.empty()) {
-        error = "Camera frame was not a JPEG and no decryption salt was available";
-        return false;
-    }
+    return false;
+}
 
-    static const std::string password_suffix = "kN2C6si0OK98p7IibGmJ1bQxY9PLWRQi94mPCxqUVgSr5w6YGGXGBaF5bKb";
-    const DecryptKeyIV key_iv = derive_key_iv(sn + password_suffix, salt, g_camera_iterations > 0 ? g_camera_iterations : 983);
-    if (key_iv.key.empty() || key_iv.iv.empty()) {
-        error = "Could not derive the camera decryption key";
+bool decrypt_with_key(const std::string &bytes, const std::string &password, const std::vector<unsigned char> &salt, int iterations, std::string &plain)
+{
+    if (bytes.size() < 32 || salt.empty() || password.empty())
         return false;
-    }
-
-    const unsigned char *cipher = reinterpret_cast<const unsigned char *>(bytes.data() + offset);
-    const int cipher_len = static_cast<int>(bytes.size() - offset);
-    std::vector<unsigned char> plain(static_cast<size_t>(cipher_len) + EVP_MAX_BLOCK_LENGTH);
+    const DecryptKeyIV key_iv = derive_key_iv(password, salt, iterations > 0 ? iterations : 983);
+    if (key_iv.key.size() != 32 || key_iv.iv.size() != 16)
+        return false;
+    // The Device page skips the first 16 bytes, then AES-256-CBC decrypts the rest
+    // with the PBKDF2 key and IV.
+    const unsigned char *cipher = reinterpret_cast<const unsigned char *>(bytes.data() + 16);
+    const int cipher_len = static_cast<int>(bytes.size() - 16);
+    if (cipher_len <= 0 || cipher_len % 16 != 0)
+        return false;
+    std::vector<unsigned char> out(static_cast<size_t>(cipher_len) + EVP_MAX_BLOCK_LENGTH);
     EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
-    if (ctx == nullptr) {
-        error = "Could not start camera frame decryption";
+    if (ctx == nullptr)
         return false;
-    }
     int out_len = 0;
     int final_len = 0;
     const bool ok = EVP_DecryptInit_ex(ctx, EVP_aes_256_cbc(), nullptr, key_iv.key.data(), key_iv.iv.data()) == 1 &&
-                    EVP_DecryptUpdate(ctx, plain.data(), &out_len, cipher, cipher_len) == 1 &&
-                    EVP_DecryptFinal_ex(ctx, plain.data() + out_len, &final_len) == 1;
+                    EVP_DecryptUpdate(ctx, out.data(), &out_len, cipher, cipher_len) == 1 &&
+                    EVP_DecryptFinal_ex(ctx, out.data() + out_len, &final_len) == 1;
     EVP_CIPHER_CTX_free(ctx);
-    if (!ok) {
-        error = "Camera frame decryption failed";
+    if (!ok)
         return false;
-    }
-    bytes.assign(reinterpret_cast<char *>(plain.data()), static_cast<size_t>(out_len + final_len));
-    if (!jpeg_bytes(bytes)) {
-        error = "Decrypted camera frame was not a JPEG";
-        return false;
-    }
-    return true;
+    plain.assign(reinterpret_cast<char *>(out.data()), static_cast<size_t>(out_len + final_len));
+    return find_jpeg(plain);
 }
 
-bool download_camera_frame(std::string &jpeg, std::string &error)
+bool decrypt_camera_frame(std::string &bytes, std::string &error, const std::string &content_type)
 {
-    try {
-    const std::string url = camera_frame_url();
-    if (url.empty()) {
-        error = "The printer camera address is not available";
-        return false;
+    const std::string sn = connected_device_sn();
+    std::vector<unsigned char> salt = decode_salt_bytes(g_camera_salt);
+    if (salt.empty() && bytes.size() >= 16 && std::memcmp(bytes.data(), "Salted__", 8) == 0)
+        salt.assign(bytes.begin() + 8, bytes.begin() + 16);
+    if (salt.empty()) {
+        static const unsigned char fallback_salt[] = {149, 92, 52, 243, 91, 38, 72, 68};
+        salt.assign(fallback_salt, fallback_salt + sizeof(fallback_salt));
     }
+
+    static const std::string password_suffix = "kN2C6si0OK98p7IibGmJ1bQxY9PLWRQi94mPCxqUVgSr5w6YGGXGBaF5bKb";
+    std::string plain;
+    std::string key_source = "none";
+    if (!sn.empty() && !g_camera_pw.empty() && decrypt_with_key(bytes, sn + g_camera_pw, salt, g_camera_iterations, plain)) {
+        key_source = "sn+start_monitor.pw";
+        bytes = std::move(plain);
+        return true;
+    }
+    if (!sn.empty() && decrypt_with_key(bytes, sn + password_suffix, salt, 983, plain)) {
+        key_source = "sn+device_suffix";
+        bytes = std::move(plain);
+        return true;
+    }
+
+    error = "Camera frame decryption failed"
+            " length=" + std::to_string(bytes.size()) +
+            " content_type=" + (content_type.empty() ? std::string("unknown") : content_type) +
+            " first_bytes=" + hex_prefix(bytes, 16) +
+            " key_source=" + key_source +
+            " pw_present=" + std::string(g_camera_pw.empty() ? "false" : "true") +
+            " salt_present=" + std::string(g_camera_salt.empty() ? "false" : "true") +
+            " iterations=" + std::to_string(g_camera_iterations);
+    return false;
+}
+
+bool download_camera_url(const std::string &url, std::string &jpeg, std::string &error)
+{
     unsigned status = 0;
+    std::string content_type;
     Http::get(url)
         .timeout_connect(3)
-        .timeout_max(5)
+        .timeout_max(8)
+        .on_header_callback([&](std::string headers) {
+            const auto pos = headers.find("Content-Type:");
+            const auto pos2 = headers.find("content-type:");
+            const auto at = pos != std::string::npos ? pos : pos2;
+            if (at == std::string::npos)
+                return;
+            content_type = headers.substr(at + 13);
+            const auto end = content_type.find_first_of("\r\n");
+            if (end != std::string::npos)
+                content_type.resize(end);
+            while (!content_type.empty() && content_type.front() == ' ')
+                content_type.erase(content_type.begin());
+        })
         .on_complete([&](std::string body, unsigned http_status) {
             jpeg = std::move(body);
             status = http_status;
@@ -1961,13 +2033,41 @@ bool download_camera_frame(std::string &jpeg, std::string &error)
             error = err;
         })
         .perform_sync();
-    if (jpeg_bytes(jpeg))
+    if (find_jpeg(jpeg))
         return true;
-    if (!jpeg.empty() && decrypt_camera_frame(jpeg, error))
+    if (!jpeg.empty() && decrypt_camera_frame(jpeg, error, content_type))
         return true;
     if (error.empty())
-        error = "Camera frame was not a JPEG (HTTP " + std::to_string(status) + ")";
+        error = "Camera frame was not a JPEG (HTTP " + std::to_string(status) +
+                ", length=" + std::to_string(jpeg.size()) +
+                ", content_type=" + (content_type.empty() ? std::string("unknown") : content_type) +
+                ", first_bytes=" + hex_prefix(jpeg, 16) + ")";
     return false;
+}
+
+bool download_camera_frame(std::string &jpeg, std::string &error)
+{
+    try {
+        const std::string primary = camera_frame_url();
+        const std::string lan = lan_camera_frame_url();
+        if (primary.empty() && lan.empty()) {
+            error = "The printer camera address is not available";
+            return false;
+        }
+        if (!primary.empty() && download_camera_url(primary, jpeg, error))
+            return true;
+        if (!lan.empty() && lan != primary) {
+            std::string lan_error;
+            std::string lan_jpeg;
+            if (download_camera_url(lan, lan_jpeg, lan_error)) {
+                jpeg = std::move(lan_jpeg);
+                error.clear();
+                return true;
+            }
+            if (!lan_error.empty())
+                error += "; LAN fallback: " + lan_error;
+        }
+        return false;
     } catch (const std::exception &e) {
         error = e.what();
         return false;
@@ -1996,11 +2096,15 @@ json set_camera_power(bool on)
             payload = &result.value["result"];
         g_camera_url = json_text(*payload, {"url"});
         g_camera_salt = json_text(*payload, {"salt"});
+        g_camera_pw = json_text(*payload, {"pw", "password"});
         if (payload->contains("iterations") && (*payload)["iterations"].is_number())
             g_camera_iterations = static_cast<int>((*payload)["iterations"].get<double>());
+        else if (payload->contains("iterations") && (*payload)["iterations"].is_string())
+            g_camera_iterations = std::atoi((*payload)["iterations"].get<std::string>().c_str());
     } else {
         g_camera_url.clear();
         g_camera_salt.clear();
+        g_camera_pw.clear();
     }
     g_camera_on = on;
     return ok_json({{"on", g_camera_on}, {"domain", camera_domain()}});
