@@ -21,6 +21,7 @@
 #include "libslic3r/Utils.hpp"
 #include "slic3r/Utils/GatewayDevice.hpp"
 #include "slic3r/Utils/GatewayService.hpp"
+#include "slic3r/Utils/GatewayProtocol.hpp"
 #include "slic3r/Utils/PrintHost.hpp"
 #include "common_func/common_func.hpp"
 
@@ -150,7 +151,7 @@ std::string extract_token(const http::request<http::string_body> &req)
     std::string token = header_value(req, "X-AI-Control-Token");
     if (!token.empty())
         return token;
-    const std::string auth = header_value(req, http::field::authorization);
+    const std::string auth = header_value(req, "Authorization");
     const std::string prefix = "Bearer ";
     if (auth.size() > prefix.size() && boost::istarts_with(auth, prefix))
         return auth.substr(prefix.size());
@@ -827,7 +828,8 @@ bool confirm_bed_is_clear()
                          "The print will not start unless you click Yes."),
                       _L("Start print?"),
                       wxYES_NO | wxNO_DEFAULT | wxICON_WARNING);
-    dlg.SetYesNoLabels(_L("Bed is clear, start print"), _L("Cancel"));
+    dlg.SetButtonLabel(wxID_YES, _L("Bed is clear, start print"));
+    dlg.SetButtonLabel(wxID_NO, _L("Cancel"));
     return dlg.ShowModal() == wxID_YES;
 }
 
