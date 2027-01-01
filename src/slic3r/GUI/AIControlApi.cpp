@@ -48,6 +48,10 @@
 #include <boost/uuid/uuid_io.hpp>
 #include <boost/algorithm/string.hpp>
 
+#include <ctime>
+#include <fstream>
+#include <initializer_list>
+
 #include <nlohmann/json.hpp>
 
 #include <wx/app.h>
@@ -720,12 +724,24 @@ json handle_save(const json &body, bool export_copy)
     if (!parent.empty() && !boost::filesystem::exists(parent))
         throw ApiError(400, "Output folder does not exist: " + parent.string());
 
-    const int rc = plater->export_3mf(boost::filesystem::path(path), SaveStrategy::Silence);
+    // Same strategy as File > Save / Save As. Silence alone writes a project
+    // without the model meshes.
+    const SaveStrategy strategy = SaveStrategy::SplitModel | SaveStrategy::ShareMesh | SaveStrategy::FullPathSources;
+    const int rc = plater->export_3mf(boost::filesystem::path(path), strategy);
     if (rc != 0)
         throw ApiError(500, "Failed to save the project as 3MF");
-    if (!export_copy)
+    if (!export_copy) {
+        Slic3r::remove_backup(plater->model(), false);
         plater->set_project_filename(wxString::FromUTF8(path));
-    return ok_json({{"path", path}});
+        plater->up_to_date(true, false);
+        plater->up_to_date(true, true);
+        wxGetApp().update_saved_preset_from_current_preset();
+        plater->reset_project_dirty_after_save();
+        plater->update_title_dirty_status();
+    }
+    boost::system::error_code ec;
+    const auto size = boost::filesystem::file_size(path, ec);
+    return ok_json({{"path", path}, {"bytes", ec ? 0 : static_cast<std::uint64_t>(size)}});
 }
 
 json handle_list_objects()
@@ -1150,15 +1166,84 @@ json handle_filament_set(int slot_1based, const json &body)
     return handle_filaments_get();
 }
 
-json list_devices_json()
+std::string json_text(const json &object, std::initializer_list<const char *> keys)
+{
+    if (!object.is_object())
+        return {};
+    for (const char *key : keys) {
+        const auto it = object.find(key);
+        if (it != object.end() && it->is_string() && !it->get<std::string>().empty())
+            return it->get<std::string>();
+    }
+    return {};
+}
+
+bool json_flag(const json &object, std::initializer_list<const char *> keys)
+{
+    if (!object.is_object())
+        return false;
+    for (const char *key : keys) {
+        const auto it = object.find(key);
+        if (it != object.end() && it->is_boolean())
+            return it->get<bool>();
+    }
+    return false;
+}
+
+json gateway_device_list()
 {
     json devices = json::array();
+    auto service = wxGetApp().gateway_service();
+    if (!service)
+        return devices;
+    const auto listed = service->request_sync("query.device.list", json::object(), std::chrono::milliseconds(4000));
+    json source = listed.error ? json::object() : listed.value;
+    if (!source.contains("devices")) {
+        const auto current = service->request_sync("query.device.current", json::object(), std::chrono::milliseconds(3000));
+        if (!current.error)
+            source = current.value;
+    }
+    const json *items = nullptr;
+    if (source.contains("devices") && source["devices"].is_array())
+        items = &source["devices"];
+    else if (source.contains("result") && source["result"].is_object() && source["result"].contains("devices"))
+        items = &source["result"]["devices"];
+    if (items == nullptr)
+        return devices;
+    const std::string current_sn = json_text(source, {"currentDeviceSn", "sn"});
+    for (const auto &item : *items) {
+        if (!item.is_object())
+            continue;
+        const std::string id = json_text(item, {"sn", "deviceSn", "device_sn", "id", "deviceId"});
+        if (id.empty())
+            continue;
+        devices.push_back({
+            {"id", id},
+            {"sn", id},
+            {"name", json_text(item, {"name", "device_name", "deviceName", "nickname"})},
+            {"online", json_flag(item, {"online", "isOnline", "connected"})},
+            {"connected", !current_sn.empty() && current_sn == id && wxGetApp().gateway_device_connected()},
+            {"ip", json_text(item, {"ip", "lanIp", "deviceIp"})},
+            {"source", "snapmaker"},
+        });
+    }
+    return devices;
+}
+
+json list_devices_json()
+{
+    json devices = gateway_device_list();
     if (DeviceManager *mgr = wxGetApp().getDeviceManager()) {
         auto add_machine = [&](MachineObject *obj, const std::string &source) {
             if (obj == nullptr)
                 return;
+            for (const auto &existing : devices) {
+                if (existing.value("id", std::string{}) == obj->dev_id)
+                    return;
+            }
             devices.push_back({
                 {"id", obj->dev_id},
+                {"sn", obj->dev_id},
                 {"name", obj->dev_name},
                 {"ip", obj->dev_ip},
                 {"online", obj->is_online()},
@@ -1173,15 +1258,17 @@ json list_devices_json()
             add_machine(kv.second, "lan");
         for (auto &kv : mgr->get_my_machine_list())
             add_machine(kv.second, "account");
-        if (MachineObject *selected = mgr->get_selected_machine()) {
-            // already listed if present
-            (void) selected;
-        }
     }
 
     json gateway = json::object();
     gateway["connected"] = wxGetApp().gateway_device_connected();
     if (auto service = wxGetApp().gateway_service()) {
+        const auto current = service->request_sync("query.device.current", json::object(), std::chrono::milliseconds(3000));
+        if (!current.error) {
+            gateway["current"] = current.value;
+            gateway["id"] = json_text(current.value, {"sn", "deviceSn", "serial_number"});
+            gateway["name"] = json_text(current.value, {"name", "device_name"});
+        }
         std::string model, name;
         std::vector<std::string> nozzles, flows;
         if (Gateway::GatewayDevice::query_machine_info(service, model, nozzles, flows, name)) {
@@ -1194,6 +1281,338 @@ json list_devices_json()
             gateway["snapshot"] = snapshot.value;
     }
     return ok_json({{"devices", devices}, {"snapmaker_gateway", gateway}});
+}
+
+json gateway_snapshot_data()
+{
+    auto service = wxGetApp().gateway_service();
+    if (!service)
+        return json::object();
+    const auto snapshot = service->get_device();
+    if (snapshot.error || !snapshot.value.is_object())
+        return json::object();
+    if (snapshot.value.contains("data") && snapshot.value["data"].is_object())
+        return snapshot.value["data"];
+    return snapshot.value;
+}
+
+const json *object_child(const json &object, const char *key)
+{
+    if (!object.is_object() || !object.contains(key) || !object[key].is_object())
+        return nullptr;
+    return &object[key];
+}
+
+json print_summary_json()
+{
+    json summary = json::object();
+    const json data = gateway_snapshot_data();
+    const json *objects = object_child(data, "objects");
+    const json *connection = object_child(data, "connection");
+    const json *identity = object_child(data, "identity");
+    if (identity != nullptr)
+        summary["device_name"] = json_text(*identity, {"name", "device_name"});
+    if (connection != nullptr) {
+        summary["connected"] = json_flag(*connection, {"connected"});
+        summary["ip"] = json_text(*connection, {"ip"});
+        summary["channel"] = json_text(*connection, {"channel", "primary_channel"});
+    } else {
+        summary["connected"] = wxGetApp().gateway_device_connected();
+    }
+    if (objects == nullptr)
+        return summary;
+
+    const json *stats = object_child(*objects, "print_stats");
+    const json *sd = object_child(*objects, "virtual_sdcard");
+    if (stats != nullptr) {
+        summary["filename"] = json_text(*stats, {"filename"});
+        summary["state"] = json_text(*stats, {"state"});
+        if (stats->contains("print_duration"))
+            summary["print_duration"] = (*stats)["print_duration"];
+        if (stats->contains("total_duration"))
+            summary["total_duration"] = (*stats)["total_duration"];
+        if (stats->contains("info") && (*stats)["info"].is_object()) {
+            const json &info = (*stats)["info"];
+            if (info.contains("current_layer"))
+                summary["current_layer"] = info["current_layer"];
+            if (info.contains("total_layer"))
+                summary["total_layer"] = info["total_layer"];
+        }
+        if (!summary.contains("current_layer") && stats->contains("current_layer"))
+            summary["current_layer"] = (*stats)["current_layer"];
+        if (!summary.contains("total_layer") && stats->contains("total_layer"))
+            summary["total_layer"] = (*stats)["total_layer"];
+    }
+    if (sd != nullptr) {
+        if (!summary.contains("filename") || summary["filename"].get<std::string>().empty())
+            summary["filename"] = json_text(*sd, {"file_path", "filename"});
+        if (sd->contains("progress"))
+            summary["progress"] = (*sd)["progress"];
+    }
+    if (stats != nullptr && stats->contains("remaining_time"))
+        summary["remaining_time"] = (*stats)["remaining_time"];
+    else if (objects->contains("print_stats") && (*objects)["print_stats"].is_object() &&
+             (*objects)["print_stats"].contains("info") && (*objects)["print_stats"]["info"].is_object() &&
+             (*objects)["print_stats"]["info"].contains("remaining_time"))
+        summary["remaining_time"] = (*objects)["print_stats"]["info"]["remaining_time"];
+    if (!summary.contains("remaining_time") && summary.contains("progress") && summary["progress"].is_number() &&
+        summary.contains("print_duration") && summary["print_duration"].is_number()) {
+        const double progress = summary["progress"].get<double>();
+        const double elapsed = summary["print_duration"].get<double>();
+        if (progress > 0.0 && progress < 1.0 && elapsed > 0.0)
+            summary["remaining_time"] = elapsed * (1.0 - progress) / progress;
+    }
+
+    json temps = json::object();
+    auto add_temp = [&](const char *object_name, const char *label) {
+        const json *obj = object_child(*objects, object_name);
+        if (obj == nullptr)
+            return;
+        json one = json::object();
+        if (obj->contains("temperature"))
+            one["temperature"] = (*obj)["temperature"];
+        if (obj->contains("target"))
+            one["target"] = (*obj)["target"];
+        if (!one.empty())
+            temps[label] = one;
+    };
+    add_temp("extruder", "extruder");
+    add_temp("extruder1", "extruder1");
+    add_temp("extruder2", "extruder2");
+    add_temp("extruder3", "extruder3");
+    add_temp("heater_bed", "bed");
+    if (!temps.empty())
+        summary["temps"] = temps;
+    return summary;
+}
+
+std::string resolve_gateway_device(const std::string &wanted)
+{
+    if (wanted.empty())
+        return {};
+    const json devices = gateway_device_list();
+    for (const auto &item : devices) {
+        if (item.value("id", std::string{}) == wanted || item.value("name", std::string{}) == wanted)
+            return item.value("id", std::string{});
+    }
+    return wanted;
+}
+
+json connect_gateway_device(const std::string &wanted, int timeout_sec)
+{
+    const std::string id = resolve_gateway_device(wanted);
+    if (id.empty())
+        throw ApiError(400, "Need a device name or id");
+    auto service = wxGetApp().gateway_service();
+    if (!service)
+        throw ApiError(503, "The Snapmaker control service is not running");
+
+    if (wxGetApp().mainframe != nullptr)
+        wxGetApp().mainframe->request_select_tab(MainFrame::tpMonitor);
+
+    const auto current = service->request_sync("query.device.current", json::object(), std::chrono::milliseconds(3000));
+    const std::string current_sn = current.error ? std::string{} : json_text(current.value, {"sn", "deviceSn", "serial_number"});
+    if (!(wxGetApp().gateway_device_connected() && current_sn == id)) {
+        auto connected = service->request_sync("action.device.connect", json{{"sn", id}}, std::chrono::milliseconds(8000));
+        if (connected.error)
+            connected = service->request_sync("action.device.connect", json{{"deviceSn", id}}, std::chrono::milliseconds(8000));
+        if (connected.error)
+            throw ApiError(502, "Could not connect the printer: " + connected.error.message);
+    }
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(std::max(1, timeout_sec));
+    while (std::chrono::steady_clock::now() < deadline) {
+        const json data = gateway_snapshot_data();
+        const json *connection = object_child(data, "connection");
+        const std::string snap_sn = json_text(data, {"sn"});
+        const bool live = wxGetApp().gateway_device_connected() ||
+            (connection != nullptr && json_flag(*connection, {"connected"}));
+        if (live && (snap_sn.empty() || snap_sn == id)) {
+            json result = list_devices_json();
+            result["selected"] = id;
+            result["connected"] = true;
+            return result;
+        }
+        if (wxTheApp != nullptr)
+            wxTheApp->Yield();
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    }
+    throw ApiError(504, "Timed out waiting for the printer connection");
+}
+
+json handle_device_select(const json &body)
+{
+    std::string wanted = body.value("id", std::string{});
+    if (wanted.empty())
+        wanted = body.value("sn", std::string{});
+    if (wanted.empty())
+        wanted = body.value("name", std::string{});
+    if (wanted.empty())
+        throw ApiError(400, "Need name, id, or sn");
+    return connect_gateway_device(wanted, body.value("timeout_sec", 20));
+}
+
+bool g_camera_on = false;
+
+std::string camera_domain()
+{
+    const json data = gateway_snapshot_data();
+    const json *connection = object_child(data, "connection");
+    const std::string channel = connection == nullptr ? std::string{} : json_text(*connection, {"channel", "primary_channel"});
+    if (boost::icontains(channel, "wan") || boost::icontains(channel, "cloud"))
+        return "wan";
+    return "lan";
+}
+
+std::string camera_frame_url()
+{
+    const json data = gateway_snapshot_data();
+    const json *connection = object_child(data, "connection");
+    const std::string ip = connection == nullptr ? std::string{} : json_text(*connection, {"ip"});
+    if (ip.empty())
+        return {};
+    return "http://" + ip + "/server/files/camera/monitor.jpg";
+}
+
+bool download_camera_frame(std::string &jpeg, std::string &error)
+{
+    const std::string url = camera_frame_url();
+    if (url.empty()) {
+        error = "The printer camera address is not available";
+        return false;
+    }
+    unsigned status = 0;
+    Http::get(url)
+        .timeout_connect(3)
+        .timeout_max(5)
+        .on_complete([&](std::string body, unsigned http_status) {
+            jpeg = std::move(body);
+            status = http_status;
+        })
+        .on_error([&](std::string body, std::string err, unsigned http_status) {
+            jpeg = std::move(body);
+            status = http_status;
+            error = err;
+        })
+        .perform_sync();
+    if (jpeg.size() >= 2 && static_cast<unsigned char>(jpeg[0]) == 0xFF && static_cast<unsigned char>(jpeg[1]) == 0xD8)
+        return true;
+    if (error.empty())
+        error = "Camera frame was not a JPEG (HTTP " + std::to_string(status) + ")";
+    return false;
+}
+
+json set_camera_power(bool on)
+{
+    auto service = wxGetApp().gateway_service();
+    if (!service)
+        throw ApiError(503, "The Snapmaker control service is not running");
+    if (!wxGetApp().gateway_device_connected())
+        throw ApiError(409, "No printer is connected. Select a device first.");
+    const char *method = on ? "camera.start_monitor" : "camera.stop_monitor";
+    json params = {{"domain", camera_domain()}};
+    if (on) {
+        params["interval"] = 0;
+        params["expect_pw"] = true;
+    }
+    const auto result = service->request_sync(method, params, std::chrono::milliseconds(8000));
+    if (result.error)
+        throw ApiError(502, std::string(on ? "Could not turn the camera on: " : "Could not turn the camera off: ") + result.error.message);
+    g_camera_on = on;
+    return ok_json({{"on", g_camera_on}, {"domain", camera_domain()}});
+}
+
+json camera_state_json()
+{
+    std::string jpeg, error;
+    const bool frame_ok = wxGetApp().gateway_device_connected() && download_camera_frame(jpeg, error);
+    if (frame_ok)
+        g_camera_on = true;
+    return ok_json({{"on", g_camera_on || frame_ok}, {"connected", wxGetApp().gateway_device_connected()}});
+}
+
+std::string camera_timestamp()
+{
+    const auto now = std::chrono::system_clock::now();
+    const std::time_t t = std::chrono::system_clock::to_time_t(now);
+    std::tm tm{};
+#ifdef _WIN32
+    gmtime_s(&tm, &t);
+#else
+    gmtime_r(&t, &tm);
+#endif
+    char buf[32];
+    std::strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%SZ", &tm);
+    return buf;
+}
+
+json capture_camera_snapshot(const std::string &device_id)
+{
+    if (!device_id.empty()) {
+        const auto current = wxGetApp().gateway_service()
+            ? wxGetApp().gateway_service()->request_sync("query.device.current", json::object(), std::chrono::milliseconds(3000))
+            : Gateway::GatewayService::ApiResult{};
+        const std::string current_sn = current.error ? std::string{} : json_text(current.value, {"sn", "deviceSn", "serial_number"});
+        if (!wxGetApp().gateway_device_connected() || (!current_sn.empty() && current_sn != device_id && resolve_gateway_device(device_id) != current_sn))
+            connect_gateway_device(device_id, 20);
+    } else if (!wxGetApp().gateway_device_connected()) {
+        throw ApiError(409, "No printer is connected. Select a device first.");
+    }
+
+    std::string jpeg;
+    std::string error;
+    bool was_on = g_camera_on;
+    if (!was_on && download_camera_frame(jpeg, error))
+        was_on = true;
+    if (!was_on)
+        set_camera_power(true);
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+    bool got = false;
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (download_camera_frame(jpeg, error)) {
+            got = true;
+            break;
+        }
+        if (wxTheApp != nullptr)
+            wxTheApp->Yield();
+        std::this_thread::sleep_for(std::chrono::milliseconds(400));
+    }
+
+    if (!was_on) {
+        try {
+            set_camera_power(false);
+        } catch (...) {
+        }
+    }
+    if (!got)
+        throw ApiError(504, error.empty() ? "Timed out waiting for a camera frame" : error);
+
+    const std::string stamp = camera_timestamp();
+    boost::filesystem::path dir = boost::filesystem::path(data_dir()) / "ai_camera";
+    boost::filesystem::create_directories(dir);
+    std::string file_stamp = stamp;
+    for (char &c : file_stamp) {
+        if (c == ':' || c == '-')
+            c = '_';
+    }
+    const boost::filesystem::path path = dir / ("snapshot_" + file_stamp + ".jpg");
+    std::ofstream out(path.string(), std::ios::binary);
+    if (!out)
+        throw ApiError(500, "Could not save the camera snapshot");
+    out.write(jpeg.data(), static_cast<std::streamsize>(jpeg.size()));
+    out.close();
+
+    std::string encoded;
+    encoded.resize(boost::beast::detail::base64::encoded_size(jpeg.size()));
+    encoded.resize(boost::beast::detail::base64::encode(encoded.data(), jpeg.data(), jpeg.size()));
+    return ok_json({
+        {"snapshot_path", path.string()},
+        {"snapshot_time", stamp},
+        {"content_type", "image/jpeg"},
+        {"jpeg_base64", encoded},
+        {"camera_restored_off", !was_on},
+    });
 }
 
 bool printer_is_snapmaker_u1()
@@ -1348,21 +1767,52 @@ json handle_print_start(const json &payload)
     throw ApiError(409, "No Snapmaker/U1 device connection is active. Connect the printer in the app first.");
 }
 
-json handle_print_status(const std::string &device_id)
+json handle_print_status(const std::string &device_id, bool auto_connect, bool want_snapshot)
 {
+    if (auto_connect && !wxGetApp().gateway_device_connected()) {
+        std::string wanted = device_id;
+        if (wanted.empty()) {
+            const json devices = gateway_device_list();
+            if (devices.size() == 1)
+                wanted = devices.front().value("id", std::string{});
+            else {
+                auto service = wxGetApp().gateway_service();
+                if (service) {
+                    const auto current = service->request_sync("query.device.current", json::object(), std::chrono::milliseconds(3000));
+                    if (!current.error)
+                        wanted = json_text(current.value, {"sn", "deviceSn", "serial_number"});
+                }
+            }
+        }
+        if (!wanted.empty())
+            connect_gateway_device(wanted, 20);
+    }
+
     json out = list_devices_json();
+    out["summary"] = print_summary_json();
     if (!device_id.empty() && wxGetApp().getDeviceManager() != nullptr) {
         MachineObject *obj = wxGetApp().getDeviceManager()->get_my_machine(device_id);
-        if (obj == nullptr)
-            throw ApiError(404, "Unknown device id: " + device_id);
-        out["device"] = {
-            {"id", obj->dev_id},
-            {"name", obj->dev_name},
-            {"print_status", obj->print_status},
-            {"print_percent", obj->mc_print_percent},
-            {"remaining_seconds", obj->mc_left_time},
-            {"online", obj->is_online()},
-        };
+        if (obj != nullptr) {
+            out["device"] = {
+                {"id", obj->dev_id},
+                {"name", obj->dev_name},
+                {"print_status", obj->print_status},
+                {"print_percent", obj->mc_print_percent},
+                {"remaining_seconds", obj->mc_left_time},
+                {"online", obj->is_online()},
+            };
+        }
+    }
+    if (want_snapshot) {
+        try {
+            const json snap = capture_camera_snapshot(device_id);
+            out["snapshot_path"] = snap.value("snapshot_path", std::string{});
+            out["snapshot_time"] = snap.value("snapshot_time", std::string{});
+        } catch (const ApiError &e) {
+            out["snapshot_error"] = e.what();
+        } catch (const std::exception &e) {
+            out["snapshot_error"] = e.what();
+        }
     }
     return out;
 }
@@ -2242,8 +2692,29 @@ json dispatch_on_main(const std::string &method, const std::string &target, cons
 
     if (method == "GET" && path == "/v1/devices")
         return list_devices_json();
-    if (method == "GET" && path == "/v1/print/status")
-        return handle_print_status(query_value(target, "device_id"));
+    if (method == "POST" && path == "/v1/devices/select")
+        return handle_device_select(payload);
+    if (method == "POST" && parts.size() == 4 && parts[1] == "devices" && parts[3] == "connect")
+        return connect_gateway_device(parts[2], payload.value("timeout_sec", 20));
+    if (method == "GET" && path == "/v1/camera")
+        return camera_state_json();
+    if (method == "POST" && path == "/v1/camera") {
+        if (!payload.contains("on") || !payload["on"].is_boolean())
+            throw ApiError(400, "Need boolean field 'on'");
+        return set_camera_power(payload["on"].get<bool>());
+    }
+    if ((method == "POST" && path == "/v1/camera/snapshot") ||
+        (method == "GET" && parts.size() == 5 && parts[1] == "devices" && parts[3] == "camera" && parts[4] == "snapshot")) {
+        const std::string device_id = parts.size() == 5 ? parts[2] : payload.value("device_id", std::string{});
+        return capture_camera_snapshot(device_id);
+    }
+    if (method == "GET" && path == "/v1/print/status") {
+        const std::string snapshot = query_value(target, "snapshot");
+        const std::string auto_connect = query_value(target, "auto_connect");
+        const bool want_snapshot = snapshot == "1" || snapshot == "true";
+        const bool want_connect = auto_connect == "1" || auto_connect == "true";
+        return handle_print_status(query_value(target, "device_id"), want_connect, want_snapshot);
+    }
 
     if (method == "POST" && path == "/v1/print/send")
         return handle_print_send(payload);

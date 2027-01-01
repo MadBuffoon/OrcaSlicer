@@ -114,13 +114,13 @@ The `content_hash` must match the dialog that was read. Dialogs about sending or
 
 ### `POST /v1/project/save`
 
-Saves the project as `.3mf`.
+Saves the project as `.3mf`, using the same export as File > Save / Save As. The file includes meshes, modifier volumes, and project settings.
 
 ```json
 { "path": "C:\\models\\cube-saved.3mf" }
 ```
 
-If `path` is omitted, the current project filename is used.
+If `path` is omitted, the current project filename is used. A new `path` is Save As.
 
 ### `POST /v1/project/export`
 
@@ -452,13 +452,51 @@ Returns estimated time, filament use per extruder, warnings/errors, and the G-co
 
 ### `GET /v1/devices`
 
-Lists devices the app already knows about, plus the Snapmaker gateway connection if one is active.
+Lists bound and known printers even before a connection is open. Each entry includes `name`, `id` / `sn`, and online state when the Snapmaker control service or the device manager knows it.
+
+### `POST /v1/devices/select`
+
+Selects a printer the same way as clicking it in the Device tab, switches the GUI to that device, and waits until the gateway is connected.
+
+```json
+{ "name": "ForHead" }
+```
+
+`id` or `sn` can be used instead of `name`. Optional `timeout_sec` defaults to 20.
+
+### `POST /v1/devices/{id}/connect`
+
+Same as select, using the device id or serial number from the path.
+
+### `GET /v1/camera`
+
+Returns whether the printer camera stream is on.
+
+### `POST /v1/camera`
+
+Turns the camera stream on or off. This is the only printer-side change these endpoints make.
+
+```json
+{ "on": true }
+```
+
+### `POST /v1/camera/snapshot`
+
+### `GET /v1/devices/{id}/camera/snapshot`
+
+Turns the camera on if it was off, waits for the first JPEG frame, saves it, and turns the camera back off if it was off before. Returns `snapshot_path` and `snapshot_time`. Optional `timeout` is 15 seconds.
 
 ### `GET /v1/print/status`
 
-Optional query: `?device_id=...`
+Optional query: `?device_id=...&auto_connect=1&snapshot=1`
 
-Returns basic print status when the app already exposes it (`print_status`, percent, remaining time).
+Returns a compact `summary` with filename, state, progress (`virtual_sdcard.progress`), `current_layer` / `total_layer`, `print_duration`, remaining time, and temperatures.
+
+`auto_connect=1` selects the last or only known printer when none is connected.
+
+`snapshot=1` runs the same camera on, grab, restore-off flow and adds `snapshot_path` and `snapshot_time`. If the camera fails, the status is still returned with `snapshot_error`.
+
+These endpoints never send, start, pause, resume, or stop a print, and they never change printer settings.
 
 ### `POST /v1/print/send`
 
