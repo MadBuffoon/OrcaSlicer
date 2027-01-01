@@ -17,6 +17,7 @@
 
 #include "slic3r/GUI/SSWCP.hpp"
 #include "slic3r/GUI/AIControlApi.hpp"
+#include "slic3r/Utils/AIControlGatewayProxy.hpp"
 #include "slic3r/GUI/DownloadManager.hpp"
 #include "slic3r/Utils/PresetUpdater.hpp"
 #ifdef __APPLE__
@@ -6350,6 +6351,7 @@ void GUI_App::stop_gateway_service()
     if (m_gateway_service)
         m_gateway_service->stop();
     m_gateway_service.reset();
+    ai_control_gateway_proxy_stop();
     clear_gateway_device();
 }
 
@@ -6599,7 +6601,9 @@ void GUI_App::register_gateway_notifications()
 
 wxString GUI_App::gateway_web_url(const wxString& page_key) const
 {
-    const std::string url = m_gateway_service ? m_gateway_service->web_url(into_u8(page_key)) : std::string{};
+    std::string url = m_gateway_service ? m_gateway_service->web_url(into_u8(page_key)) : std::string{};
+    if (!url.empty() && app_config != nullptr && app_config->get_bool("debug_gateway_proxy") && m_gateway_service)
+        url = ai_control_gateway_proxy_rewrite(url, m_gateway_service->port());
     if (!url.empty())
         return from_u8(url);
 
@@ -6610,7 +6614,10 @@ wxString GUI_App::gateway_web_url(const wxString& page_key) const
 
 std::string GUI_App::gateway_localfile_url(const std::string& file_path) const
 {
-    return m_gateway_service ? m_gateway_service->localfile_url(file_path) : std::string{};
+    std::string url = m_gateway_service ? m_gateway_service->localfile_url(file_path) : std::string{};
+    if (!url.empty() && app_config != nullptr && app_config->get_bool("debug_gateway_proxy") && m_gateway_service)
+        url = ai_control_gateway_proxy_rewrite(url, m_gateway_service->port());
+    return url;
 }
 
 Gateway::PreprintStoreResult GUI_App::gateway_store_preprint_context(const std::string& id, const nlohmann::json& payload) const
@@ -6626,6 +6633,8 @@ bool GUI_App::is_gateway_url(const wxString& url) const
     if (base_url.empty())
         return false;
     const std::string candidate = into_u8(url);
+    if (ai_control_gateway_proxy_matches(candidate))
+        return true;
     if (candidate.rfind(base_url, 0) != 0)
         return false;
     if (candidate.size() == base_url.size())

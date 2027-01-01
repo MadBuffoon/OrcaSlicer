@@ -275,8 +275,10 @@ private:
                 self->fail(error.message());
                 return;
             }
+            const std::string frame = beast::buffers_to_string(self->buffer.data());
+            ai_control_log_traffic("gateway", "in", frame);
             if (self->listener.message)
-                self->listener.message(beast::buffers_to_string(self->buffer.data()));
+                self->listener.message(frame);
             self->buffer.clear();
             if (!self->closing)
                 self->do_read();
@@ -429,6 +431,9 @@ bool GatewayWebSocketTransport::send(const std::string& message)
     }
     if (!session || !io_context)
         return false;
+    // Log at the socket so every JSON-RPC id is recorded, including any send
+    // that does not go through GatewayService::send_request.
+    ai_control_log_traffic("gateway", "out", message);
     session->send_from_any_thread(message);
     // Keep io_context alive through post, but release Session before io_context can be destroyed.
     session.reset();
@@ -638,7 +643,6 @@ std::int64_t GatewayService::send_request(const std::string& method, const nlohm
         pending_requests_.emplace(id, PendingRequest{std::move(callback)});
     }
     const std::string request_text = build_jsonrpc_request(id, method, params).dump();
-    ai_control_log_traffic("gateway", "out", request_text);
     if (!dependencies_.websocket->send(request_text)) {
         complete_pending(id, {GatewayErrorCode::TransportError, "failed to queue websocket request"}, nlohmann::json::object());
         return id;
@@ -670,7 +674,6 @@ GatewayService::ApiResult GatewayService::request_sync(const std::string&       
                                                      true});
     }
     const std::string request_text = build_jsonrpc_request(id, method, params).dump();
-    ai_control_log_traffic("gateway", "out", request_text);
     if (!dependencies_.websocket->send(request_text)) {
         std::lock_guard<std::mutex> lock(pending_mutex_);
         pending_requests_.erase(id);
@@ -683,12 +686,7 @@ GatewayService::ApiResult GatewayService::request_sync(const std::string&       
         result.error = {GatewayErrorCode::TransportError, "request timed out"};
         return result;
     }
-    result = future.get();
-    if (result.error)
-        ai_control_log_traffic("gateway", "in", std::string("error: ") + result.error.message);
-    else
-        ai_control_log_traffic("gateway", "in", result.value.dump());
-    return result;
+    return future.get();
 }
 
 std::int64_t GatewayService::watch_device(const nlohmann::json& params, RpcCallback callback)
@@ -1065,7 +1063,6 @@ GatewayError GatewayService::connect_websocket(std::uint16_t port)
 
 void GatewayService::handle_websocket_message(const std::string& message)
 {
-    ai_control_log_traffic("gateway", "in", message);
     const auto parsed = parse_json_object(message);
     if (!parsed.has_value())
         return;

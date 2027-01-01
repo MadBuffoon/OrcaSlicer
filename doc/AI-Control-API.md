@@ -23,6 +23,7 @@ Config keys:
 | `ai_control_api_enabled` | `false` | Turns the listener on |
 | `ai_control_api_port` | `13640` | Port on `127.0.0.1` |
 | `ai_control_api_token` | generated | Required request token |
+| `debug_gateway_proxy` | `false` | When `1`, Device pages load through a local logging proxy |
 
 ## Authentication
 
@@ -452,9 +453,11 @@ Returns estimated time, filament use per extruder, warnings/errors, and the G-co
 
 ### `GET /v1/debug/gateway_log`
 
-Returns the last 100 wx-bridge and gateway messages. `channel` is `bridge` or `gateway`. `direction` is `in` for messages received by Orca and `out` for messages Orca sent. Use this after clicking a printer in the Device tab to see the exact connect traffic. This endpoint is read-only and does not wait on the GUI thread.
+Returns the last 200 wx-bridge and gateway messages. `channel` is `bridge`, `gateway`, or `gateway_page`. `direction` is `in` for messages received by Orca and `out` for messages Orca sent. JSON-RPC rows also include `id` and `method` when those fields are present. Gateway websocket frames are logged at the socket, so every request id from Orca's gateway client is recorded. This endpoint is read-only and does not wait on the GUI thread.
 
-The Device page is a Flutter web build. It talks to Orca by posting WCP JSON through the `wx` script-message bridge (`window.wx.postMessage` / `window.sendMessage`). Orca replies with `window.postMessage`. `selectDevice` is an internal Flutter method, so posting `{cmd:"selectDevice"}` does not select a printer. A real click is expected to show up as bridge traffic such as `sw_Connect`, and as gateway traffic if Orca's gateway client is involved. The page can also call the local gateway itself; those browser requests do not pass through Orca and will not appear in this log.
+After a printer connects, Orca's own client sends `query.device.current`, then `query.device.objects`, then `action.device.watch`. The objects request is the id that sits between the current-device queries and the watch request.
+
+Set `debug_gateway_proxy=1` in `Snapmaker_Orca.conf` and restart Orca to record the Device page's own gateway traffic. The page is then loaded through `127.0.0.1` on a local proxy port, and those WebSocket frames are stored with `channel` `gateway_page`.
 
 ### `GET /v1/devices`
 
@@ -470,7 +473,7 @@ Selects a printer the same way as clicking it in the Device tab, switches the GU
 
 `id` or `sn` can be used instead of `name`. Optional `timeout_sec` defaults to 20. Optional `type` is `LAN` or `WAN`.
 
-The connect call switches to the Device tab and asks the Device page to select that printer, the same way a click does. It then waits until the gateway reports the printer connected. Bind secrets are not required.
+The connect call switches to the Device tab and sends `action.device.connect` on the gateway websocket. The params include `sn`, `type`, `link_mode`, and the list fields `deviceId`, `userId`, `isBind`, and `productId` when `query.device.list` provides them. It then waits until the gateway reports the printer connected.
 
 ```json
 { "name": "ForHead", "type": "WAN" }

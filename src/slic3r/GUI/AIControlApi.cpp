@@ -36,6 +36,7 @@
 #include "slic3r/Utils/GatewayDevice.hpp"
 #include "slic3r/Utils/GatewayService.hpp"
 #include "slic3r/Utils/AIControlTrafficLog.hpp"
+#include "slic3r/Utils/AIControlGatewayProxy.hpp"
 #include "slic3r/Utils/GatewayProtocol.hpp"
 #include "slic3r/Utils/PrintHost.hpp"
 #include "common_func/common_func.hpp"
@@ -1492,8 +1493,15 @@ json device_tab_connect_params(const std::string &wanted, const std::string &typ
     const json raw = raw_gateway_device(wanted);
     std::string type = normalize_connect_type(type_override);
     const std::string ip = !device.ip.empty() ? device.ip : json_text(raw, {"ip", "lanIp", "deviceIp"});
-    if (type.empty())
-        type = ip.empty() ? "WAN" : "LAN";
+    if (type.empty()) {
+        const std::string listed = json_text(raw, {"type", "link_mode", "linkMode"});
+        if (listed == "WAN" || listed == "wan")
+            type = "WAN";
+        else if (listed == "LAN" || listed == "lan")
+            type = "LAN";
+        else
+            type = ip.empty() ? "WAN" : "LAN";
+    }
 
     // Same credential map the Device-tab connect builds in DeviceModel::Dp
     // (WAN) and the LAN endpoint builder: sn, link_mode, and the bind fields.
@@ -1516,6 +1524,9 @@ json device_tab_connect_params(const std::string &wanted, const std::string &typ
     copy_connect_field(params, raw, "accessCode", "accessCode");
     copy_connect_field(params, raw, "clientId", "clientId");
     copy_connect_field(params, raw, "productId", "productId");
+    copy_connect_field(params, raw, "deviceId", "deviceId");
+    copy_connect_field(params, raw, "userId", "userId");
+    copy_connect_field(params, raw, "isBind", "isBind");
     copy_connect_field(params, raw, "port", "port");
     copy_connect_field(params, raw, "ca", "ca");
     copy_connect_field(params, raw, "cert", "cert");
@@ -1559,7 +1570,7 @@ bool run_device_script(wxWebView *view, const std::string &script)
     }
 }
 
-json start_device_page_connect(const std::string &wanted)
+json start_device_page_connect(const std::string &wanted, const std::string &type_override = {})
 {
     const GatewayDeviceRef device = find_gateway_device(wanted);
     if (device.id.empty())
@@ -1568,35 +1579,13 @@ json start_device_page_connect(const std::string &wanted)
         throw ApiError(503, "The Snapmaker control service is not running");
 
     MainFrame *frame = wxGetApp().mainframe;
-    if (frame == nullptr)
-        throw ApiError(503, "The main window is not available");
-    frame->request_select_tab(MainFrame::tpMonitor);
-    if (frame->m_printer_view == nullptr)
-        throw ApiError(503, "The Device view is not available");
+    if (frame != nullptr)
+        frame->request_select_tab(MainFrame::tpMonitor);
 
-    wxWebView *view = frame->m_printer_view->get_browser();
-    if (view == nullptr)
-        throw ApiError(503, "The Device web view is not available");
-
-    if (!device_page_ready(view)) {
-        frame->load_printer_url();
-        return ok_json({{"selected", device.id}, {"page_ready", false}, {"connected", false}});
-    }
-
-    // The Device page is a Flutter app. A host click is a Flutter gesture, so
-    // ask the page to select this printer by posting the same kind of window
-    // message the page already listens for, including the printer serial.
-    json message = {
-        {"cmd", "selectDevice"},
-        {"sn", device.id},
-        {"id", device.id},
-        {"name", device.name},
-    };
-    const std::string script =
-        "window.postMessage(" + message.dump() + ", '*');";
-    ai_control_log_traffic("bridge", "out", message.dump());
-    const bool sent = run_device_script(view, script);
-    return ok_json({{"selected", device.id}, {"page_ready", true}, {"script_sent", sent}, {"connected", false}});
+    // The Device page connects through the gateway itself. Send the same
+    // gateway connect request, with the bind fields from query.device.list.
+    const json params = device_tab_connect_params(device.id, type_override);
+    return ok_json({{"selected", device.id}, {"connected", false}, {"connect", params}});
 }
 
 json device_connect_status(const std::string &wanted)
@@ -1624,8 +1613,27 @@ json device_connect_status(const std::string &wanted)
 json connect_gateway_device(const std::string &wanted, int timeout_sec, const std::string &type_override = {})
 {
     (void) timeout_sec;
-    (void) type_override;
-    return start_device_page_connect(wanted);
+    return start_device_page_connect(wanted, type_override);
+}
+
+json send_gateway_device_connect(const json &params)
+{
+    auto service = wxGetApp().gateway_service();
+    if (!service)
+        throw ApiError(503, "The Snapmaker control service is not running");
+
+    // Read-only discovery. Failures are ignored; the connect method below is
+    // the one the gateway already accepted in earlier live tests.
+    for (const char *method : {"rpc.discover", "rpc.listMethods", "system.listMethods"}) {
+        const auto discovered = service->request_sync(method, json::object(), std::chrono::milliseconds(1500));
+        if (!discovered.error)
+            break;
+    }
+
+    const auto result = service->request_sync("action.device.connect", params, std::chrono::milliseconds(20000));
+    if (result.error)
+        throw ApiError(502, std::string("Could not connect the printer: ") + result.error.message);
+    return result.value;
 }
 
 json handle_device_select(const json &body)
@@ -3007,9 +3015,13 @@ json finish_device_connect(const std::string &wanted, int timeout_sec, json star
 {
     if (started.value("connected", false))
         return started;
+    if (!started.contains("connect") || !started["connect"].is_object())
+        started = run_on_main_thread("POST", "/v1/devices/select", json{{"id", wanted}, {"start_only", true}}.dump());
+    if (started.contains("connect") && started["connect"].is_object())
+        send_gateway_device_connect(started["connect"]);
+
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(std::max(1, timeout_sec));
     while (std::chrono::steady_clock::now() < deadline) {
-        started = run_on_main_thread("POST", "/v1/devices/select", json{{"id", wanted}, {"start_only", true}}.dump());
         json status = run_on_main_thread("GET", "/v1/devices/connect_status?id=" + Http::url_encode(wanted), "");
         if (status.value("connected", false)) {
             json result = run_on_main_thread("GET", "/v1/devices", "");
@@ -3019,7 +3031,7 @@ json finish_device_connect(const std::string &wanted, int timeout_sec, json star
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(400));
     }
-    throw ApiError(504, "Timed out waiting for the Device page to connect the printer");
+    throw ApiError(504, "Timed out waiting for the gateway to connect the printer");
 }
 
 json finish_slice_request(const json &payload, json started)
