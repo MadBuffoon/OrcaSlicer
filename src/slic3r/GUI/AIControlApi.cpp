@@ -25,6 +25,7 @@
 
 #include "libslic3r/AppConfig.hpp"
 #include "libslic3r/PresetBundle.hpp"
+#include "libslic3r/Print.hpp"
 #include "libslic3r/PrintConfig.hpp"
 #include "libslic3r/Model.hpp"
 #include "libslic3r/TriangleMesh.hpp"
@@ -39,7 +40,10 @@
 #include "slic3r/Utils/AIControlGatewayProxy.hpp"
 #include "slic3r/Utils/GatewayProtocol.hpp"
 #include "slic3r/Utils/PrintHost.hpp"
+#include "slic3r/Utils/FileDecrypt.hpp"
 #include "common_func/common_func.hpp"
+
+#include <openssl/evp.h>
 
 #include <boost/asio.hpp>
 #include <boost/beast/core.hpp>
@@ -78,9 +82,12 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <climits>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -1320,6 +1327,153 @@ const json *object_child(const json &object, const char *key)
     return &object[key];
 }
 
+double json_number(const json &value)
+{
+    if (value.is_number())
+        return value.get<double>();
+    if (value.is_string()) {
+        try {
+            return std::stod(value.get<std::string>());
+        } catch (...) {
+            return 0.0;
+        }
+    }
+    return 0.0;
+}
+
+double parse_duration_seconds(const std::string &text)
+{
+    if (text.empty())
+        return 0.0;
+    double total = 0.0;
+    double number = 0.0;
+    bool have_number = false;
+    bool any_unit = false;
+    for (size_t i = 0; i < text.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(text[i]);
+        if (std::isdigit(c) || c == '.') {
+            number = number * 10.0 + (c == '.' ? 0.0 : (c - '0'));
+            if (c != '.')
+                have_number = true;
+            continue;
+        }
+        if (!have_number)
+            continue;
+        if (c == 'd')
+            total += number * 86400.0;
+        else if (c == 'h')
+            total += number * 3600.0;
+        else if (c == 'm')
+            total += number * 60.0;
+        else if (c == 's')
+            total += number;
+        else
+            continue;
+        any_unit = true;
+        number = 0.0;
+        have_number = false;
+    }
+    if (!any_unit && have_number)
+        return number;
+    return total;
+}
+
+double sliced_estimated_seconds()
+{
+    try {
+        Plater *plater = wxGetApp().plater();
+        if (plater == nullptr)
+            return 0.0;
+        PartPlate *plate = plater->get_partplate_list().get_curr_plate();
+        if (plate == nullptr)
+            return 0.0;
+        if (Print *print = plate->fff_print()) {
+            const double parsed = parse_duration_seconds(print->print_statistics().estimated_normal_print_time);
+            if (parsed > 0.0)
+                return parsed;
+        }
+        if (GCodeProcessorResult *gcode = plate->get_slice_result()) {
+            const float t = gcode->print_statistics.modes[static_cast<size_t>(PrintEstimatedStatistics::ETimeMode::Normal)].time;
+            if (t > 0.f)
+                return t;
+        }
+    } catch (...) {
+    }
+    return 0.0;
+}
+
+std::string connected_device_ip()
+{
+    const json data = gateway_snapshot_data();
+    const json *connection = object_child(data, "connection");
+    std::string ip = connection == nullptr ? std::string{} : json_text(*connection, {"ip", "lan_ip", "lanIp", "device_ip"});
+    if (!ip.empty())
+        return ip;
+
+    std::string sn;
+    if (connection != nullptr)
+        sn = json_text(*connection, {"sn", "deviceSn"});
+    if (sn.empty()) {
+        const json *identity = object_child(data, "identity");
+        if (identity != nullptr)
+            sn = json_text(*identity, {"sn", "deviceSn", "serial_number"});
+    }
+    if (auto service = wxGetApp().gateway_service()) {
+        try {
+            const auto current = service->request_sync("query.device.current", json::object(), std::chrono::milliseconds(2000));
+            if (!current.error) {
+                if (sn.empty())
+                    sn = json_text(current.value, {"sn", "deviceSn", "serial_number"});
+                ip = json_text(current.value, {"ip", "lanIp", "lan_ip"});
+                if (!ip.empty())
+                    return ip;
+            }
+        } catch (...) {
+        }
+    }
+
+    const json raw_devices = gateway_raw_devices();
+    if (raw_devices.is_array()) {
+        for (const auto &item : raw_devices) {
+            if (!item.is_object())
+                continue;
+            const std::string id = json_text(item, {"sn", "deviceSn", "device_sn", "id"});
+            if (!sn.empty() && id != sn)
+                continue;
+            ip = json_text(item, {"ip", "lanIp", "lan_ip", "deviceIp"});
+            if (!ip.empty())
+                return ip;
+        }
+    }
+
+    if (DeviceManager *mgr = wxGetApp().getDeviceManager()) {
+        MachineObject *obj = sn.empty() ? nullptr : mgr->get_my_machine(sn);
+        if (obj == nullptr)
+            obj = mgr->get_selected_machine();
+        if (obj != nullptr && !obj->dev_ip.empty())
+            return obj->dev_ip;
+    }
+    return {};
+}
+
+std::string connected_device_sn()
+{
+    const json data = gateway_snapshot_data();
+    const json *identity = object_child(data, "identity");
+    std::string sn = identity == nullptr ? std::string{} : json_text(*identity, {"sn", "deviceSn", "serial_number"});
+    if (!sn.empty())
+        return sn;
+    if (auto service = wxGetApp().gateway_service()) {
+        try {
+            const auto current = service->request_sync("query.device.current", json::object(), std::chrono::milliseconds(2000));
+            if (!current.error)
+                return json_text(current.value, {"sn", "deviceSn", "serial_number"});
+        } catch (...) {
+        }
+    }
+    return {};
+}
+
 json print_summary_json()
 {
     json summary = json::object();
@@ -1336,6 +1490,8 @@ json print_summary_json()
     } else {
         summary["connected"] = wxGetApp().gateway_device_connected();
     }
+    if (!summary.contains("ip") || !summary["ip"].is_string() || summary["ip"].get<std::string>().empty())
+        summary["ip"] = connected_device_ip();
     if (objects == nullptr)
         return summary;
 
@@ -1372,11 +1528,29 @@ json print_summary_json()
              (*objects)["print_stats"].contains("info") && (*objects)["print_stats"]["info"].is_object() &&
              (*objects)["print_stats"]["info"].contains("remaining_time"))
         summary["remaining_time"] = (*objects)["print_stats"]["info"]["remaining_time"];
-    if (!summary.contains("remaining_time") && summary.contains("progress") && summary["progress"].is_number() &&
-        summary.contains("print_duration") && summary["print_duration"].is_number()) {
-        const double progress = summary["progress"].get<double>();
-        const double elapsed = summary["print_duration"].get<double>();
-        if (progress > 0.0 && progress < 1.0 && elapsed > 0.0)
+
+    const double estimated = sliced_estimated_seconds();
+    if (estimated > 0.0)
+        summary["estimated_total"] = estimated;
+
+    double progress = summary.contains("progress") ? json_number(summary["progress"]) : 0.0;
+    if (progress > 1.0 && progress <= 100.0)
+        progress /= 100.0;
+    const double elapsed = summary.contains("print_duration") ? json_number(summary["print_duration"]) : 0.0;
+    const bool have_remaining = summary.contains("remaining_time");
+    double remaining = have_remaining ? json_number(summary["remaining_time"]) : -1.0;
+    bool unreasonable = !have_remaining || remaining < 0.0;
+    if (!unreasonable && estimated > 0.0 && remaining > estimated + 60.0 && remaining > estimated * 1.15)
+        unreasonable = true;
+    if (!unreasonable && estimated <= 0.0 && progress > 0.005 && progress < 1.0 && elapsed > 0.0) {
+        const double guess = elapsed * (1.0 - progress) / progress;
+        if (remaining > guess * 3.0 && remaining > guess + 600.0)
+            unreasonable = true;
+    }
+    if (unreasonable) {
+        if (estimated > 0.0 && elapsed >= 0.0 && elapsed < estimated)
+            summary["remaining_time"] = estimated - elapsed;
+        else if (progress > 0.0 && progress < 1.0 && elapsed > 0.0)
             summary["remaining_time"] = elapsed * (1.0 - progress) / progress;
     }
 
@@ -1651,6 +1825,9 @@ json handle_device_select(const json &body)
 }
 
 bool g_camera_on = false;
+std::string g_camera_url;
+std::string g_camera_salt;
+int g_camera_iterations = 983;
 
 std::string camera_domain()
 {
@@ -1664,12 +1841,102 @@ std::string camera_domain()
 
 std::string camera_frame_url()
 {
-    const json data = gateway_snapshot_data();
-    const json *connection = object_child(data, "connection");
-    const std::string ip = connection == nullptr ? std::string{} : json_text(*connection, {"ip"});
+    if (!g_camera_url.empty()) {
+        if (g_camera_url.rfind("http://", 0) == 0 || g_camera_url.rfind("https://", 0) == 0)
+            return g_camera_url;
+        const std::string ip = connected_device_ip();
+        if (!ip.empty() && !g_camera_url.empty() && g_camera_url.front() == '/')
+            return "http://" + ip + g_camera_url;
+    }
+    const std::string ip = connected_device_ip();
     if (ip.empty())
         return {};
     return "http://" + ip + "/server/files/camera/monitor.jpg";
+}
+
+bool jpeg_bytes(const std::string &bytes)
+{
+    return bytes.size() >= 2 && static_cast<unsigned char>(bytes[0]) == 0xFF && static_cast<unsigned char>(bytes[1]) == 0xD8;
+}
+
+std::vector<unsigned char> decode_salt_bytes(const std::string &salt)
+{
+    std::vector<unsigned char> out;
+    if (salt.size() >= 2 && salt.size() % 2 == 0) {
+        bool hex = true;
+        for (unsigned char c : salt) {
+            if (!std::isxdigit(c))
+                hex = false;
+        }
+        if (hex) {
+            for (size_t i = 0; i + 1 < salt.size(); i += 2) {
+                const std::string byte = salt.substr(i, 2);
+                out.push_back(static_cast<unsigned char>(std::stoul(byte, nullptr, 16)));
+            }
+            return out;
+        }
+    }
+    out.assign(salt.begin(), salt.end());
+    return out;
+}
+
+bool decrypt_camera_frame(std::string &bytes, std::string &error)
+{
+    if (bytes.size() < 16) {
+        error = "Camera frame was too small to decrypt";
+        return false;
+    }
+    const std::string sn = connected_device_sn();
+    if (sn.empty()) {
+        error = "Camera frame was encrypted and the printer serial number is not available";
+        return false;
+    }
+
+    std::vector<unsigned char> salt;
+    size_t offset = 0;
+    static const char salted[] = "Salted__";
+    if (bytes.size() >= 16 && std::memcmp(bytes.data(), salted, 8) == 0) {
+        salt.assign(bytes.begin() + 8, bytes.begin() + 16);
+        offset = 16;
+    } else if (!g_camera_salt.empty()) {
+        salt = decode_salt_bytes(g_camera_salt);
+    }
+    if (salt.empty()) {
+        error = "Camera frame was not a JPEG and no decryption salt was available";
+        return false;
+    }
+
+    static const std::string password_suffix = "kN2C6si0OK98p7IibGmJ1bQxY9PLWRQi94mPCxqUVgSr5w6YGGXGBaF5bKb";
+    const DecryptKeyIV key_iv = derive_key_iv(sn + password_suffix, salt, g_camera_iterations > 0 ? g_camera_iterations : 983);
+    if (key_iv.key.empty() || key_iv.iv.empty()) {
+        error = "Could not derive the camera decryption key";
+        return false;
+    }
+
+    const unsigned char *cipher = reinterpret_cast<const unsigned char *>(bytes.data() + offset);
+    const int cipher_len = static_cast<int>(bytes.size() - offset);
+    std::vector<unsigned char> plain(static_cast<size_t>(cipher_len) + EVP_MAX_BLOCK_LENGTH);
+    EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+    if (ctx == nullptr) {
+        error = "Could not start camera frame decryption";
+        return false;
+    }
+    int out_len = 0;
+    int final_len = 0;
+    const bool ok = EVP_DecryptInit_ex(ctx, EVP_aes_256_cbc(), nullptr, key_iv.key.data(), key_iv.iv.data()) == 1 &&
+                    EVP_DecryptUpdate(ctx, plain.data(), &out_len, cipher, cipher_len) == 1 &&
+                    EVP_DecryptFinal_ex(ctx, plain.data() + out_len, &final_len) == 1;
+    EVP_CIPHER_CTX_free(ctx);
+    if (!ok) {
+        error = "Camera frame decryption failed";
+        return false;
+    }
+    bytes.assign(reinterpret_cast<char *>(plain.data()), static_cast<size_t>(out_len + final_len));
+    if (!jpeg_bytes(bytes)) {
+        error = "Decrypted camera frame was not a JPEG";
+        return false;
+    }
+    return true;
 }
 
 bool download_camera_frame(std::string &jpeg, std::string &error)
@@ -1694,7 +1961,9 @@ bool download_camera_frame(std::string &jpeg, std::string &error)
             error = err;
         })
         .perform_sync();
-    if (jpeg.size() >= 2 && static_cast<unsigned char>(jpeg[0]) == 0xFF && static_cast<unsigned char>(jpeg[1]) == 0xD8)
+    if (jpeg_bytes(jpeg))
+        return true;
+    if (!jpeg.empty() && decrypt_camera_frame(jpeg, error))
         return true;
     if (error.empty())
         error = "Camera frame was not a JPEG (HTTP " + std::to_string(status) + ")";
@@ -1721,6 +1990,18 @@ json set_camera_power(bool on)
     const auto result = service->request_sync(method, params, std::chrono::milliseconds(8000));
     if (result.error)
         throw ApiError(502, std::string(on ? "Could not turn the camera on: " : "Could not turn the camera off: ") + result.error.message);
+    if (on) {
+        const json *payload = &result.value;
+        if (result.value.contains("result") && result.value["result"].is_object())
+            payload = &result.value["result"];
+        g_camera_url = json_text(*payload, {"url"});
+        g_camera_salt = json_text(*payload, {"salt"});
+        if (payload->contains("iterations") && (*payload)["iterations"].is_number())
+            g_camera_iterations = static_cast<int>((*payload)["iterations"].get<double>());
+    } else {
+        g_camera_url.clear();
+        g_camera_salt.clear();
+    }
     g_camera_on = on;
     return ok_json({{"on", g_camera_on}, {"domain", camera_domain()}});
 }
@@ -1768,9 +2049,7 @@ json capture_camera_snapshot(const std::string &device_id)
 
     std::string jpeg;
     std::string error;
-    bool was_on = g_camera_on;
-    if (!was_on && download_camera_frame(jpeg, error))
-        was_on = true;
+    const bool was_on = g_camera_on;
     if (!was_on)
         set_camera_power(true);
 
@@ -1867,16 +2146,37 @@ bool confirm_bed_is_clear()
     return dlg.ShowModal() == wxID_YES;
 }
 
-json open_u1_job_dialog(Plater *plater, bool upload_only)
+std::string sanitize_upload_filename(std::string name)
+{
+    name = boost::filesystem::path(name).filename().string();
+    name = filter_characters(name, "<>[]:/\\|?*\"");
+    while (!name.empty() && (name.front() == ' ' || name.front() == '.'))
+        name.erase(name.begin());
+    while (!name.empty() && name.back() == ' ')
+        name.pop_back();
+    if (name.empty())
+        throw ApiError(400, "filename is empty after removing unsupported characters");
+    if (boost::filesystem::path(name).extension() != ".gcode")
+        name += ".gcode";
+    return name;
+}
+
+std::string upload_filename_for_request(Plater *plater, const json &payload)
+{
+    if (payload.contains("filename")) {
+        if (!payload["filename"].is_string())
+            throw ApiError(400, "filename must be a string");
+        return sanitize_upload_filename(payload["filename"].get<std::string>());
+    }
+    return sanitize_upload_filename(plater->default_upload_filename());
+}
+
+json open_u1_job_dialog(Plater *plater, bool upload_only, const std::string &display_name)
 {
     PartPlate *plate = require_ready_plate(plater);
     const std::string source_path = plate->get_tmp_gcode_path();
     if (source_path.empty() || !boost::filesystem::exists(source_path))
         throw ApiError(409, "Sliced G-code is missing. Slice the plate first.");
-
-    std::string display_name = boost::filesystem::path(source_path).filename().string();
-    if (display_name.empty())
-        display_name = "ai_control_job.gcode";
 
     nlohmann::json store_payload;
     store_payload["file_path"] = source_path;
@@ -1905,13 +2205,14 @@ json open_u1_job_dialog(Plater *plater, bool upload_only)
         {"print_started", false},
         {"dialog_finished", finished},
         {"gcode_path", source_path},
+        {"filename", display_name},
         {"note", upload_only
                      ? "The job was prepared/uploaded only. Printing was not started. Use POST /v1/print/start with confirm_start_print=true after the owner confirms the bed is clear."
                      : "The existing Snapmaker print preprocessing page was opened after a person confirmed the bed is clear."},
     });
 }
 
-json upload_with_printhost(Plater *plater, bool start_print)
+json upload_with_printhost(Plater *plater, bool start_print, const std::string &filename)
 {
     PartPlate *plate = require_ready_plate(plater);
     DynamicPrintConfig *printer_config = &require_bundle()->printers.get_edited_preset().config;
@@ -1920,7 +2221,7 @@ json upload_with_printhost(Plater *plater, bool start_print)
         throw ApiError(409, "No printer upload host is configured. Connect the Snapmaker U1 in the Device tab first.");
 
     upload_job.upload_data.source_path = plate->get_tmp_gcode_path();
-    upload_job.upload_data.upload_path = boost::filesystem::path(upload_job.upload_data.source_path).filename();
+    upload_job.upload_data.upload_path = filename;
     upload_job.upload_data.use_3mf = false;
     upload_job.upload_data.post_action = start_print ? PrintHostPostUploadAction::StartPrint : PrintHostPostUploadAction::None;
     wxGetApp().printhost_job_queue().enqueue(std::move(upload_job));
@@ -1928,6 +2229,7 @@ json upload_with_printhost(Plater *plater, bool start_print)
         {"queued", true},
         {"print_started", start_print},
         {"upload_only", !start_print},
+        {"filename", filename},
         {"note", start_print ? "Upload queued and print start requested after GUI confirmation."
                              : "Upload queued. Printing was not started."},
     });
@@ -1944,10 +2246,11 @@ json handle_print_send(const json &payload)
         throw ApiError(400, "Send one plate at a time. Select the plate, slice it, then send.");
     require_ready_plate(plater);
 
+    const std::string filename = upload_filename_for_request(plater, payload);
     if (printer_is_snapmaker_u1() || wxGetApp().gateway_device_connected())
-        return open_u1_job_dialog(plater, true);
+        return open_u1_job_dialog(plater, true, filename);
     if (wxGetApp().physical_printer_connected())
-        return upload_with_printhost(plater, false);
+        return upload_with_printhost(plater, false, filename);
 
     throw ApiError(409, "No Snapmaker/U1 device connection is active. List devices with GET /v1/devices and connect the printer in the app first.");
 }
@@ -1964,10 +2267,11 @@ json handle_print_start(const json &payload)
     if (!confirm_bed_is_clear())
         throw ApiError(403, "Print start cancelled: a person did not confirm that the print bed is clear.");
 
+    const std::string filename = upload_filename_for_request(plater, payload);
     if (printer_is_snapmaker_u1() || wxGetApp().gateway_device_connected())
-        return open_u1_job_dialog(plater, false);
+        return open_u1_job_dialog(plater, false, filename);
     if (wxGetApp().physical_printer_connected())
-        return upload_with_printhost(plater, true);
+        return upload_with_printhost(plater, true, filename);
 
     throw ApiError(409, "No Snapmaker/U1 device connection is active. Connect the printer in the app first.");
 }

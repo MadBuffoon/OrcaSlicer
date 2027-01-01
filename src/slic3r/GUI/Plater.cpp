@@ -24300,6 +24300,58 @@ wxString Plater::get_export_gcode_filename(const wxString & extension, bool only
     return p->get_export_gcode_filename(extension, only_filename, export_all);
 }
 
+std::string Plater::default_upload_filename()
+{
+    // Same sequence as Plater::send_gcode_legacy before the Send dialog:
+    // output_filepath_for_project, ASCII fold, then print-time placeholders.
+    fs::path output_file;
+    try {
+        const unsigned int state = this->p->update_restart_background_process(false, false);
+        if (state & priv::UPDATE_BACKGROUND_PROCESS_INVALID)
+            output_file.clear();
+        else
+            output_file = this->p->background_process.output_filepath_for_project("");
+    } catch (const std::exception &) {
+        output_file.clear();
+    }
+
+    PartPlate *current_plate = this->get_partplate_list().get_curr_plate();
+    if (output_file.empty() && current_plate != nullptr && current_plate->fff_print() != nullptr)
+        output_file = current_plate->fff_print()->output_filepath("");
+    if (output_file.empty())
+        output_file = "Untitled.gcode";
+
+    output_file = fs::path(Slic3r::fold_utf8_to_ascii(output_file.string()));
+
+    if (current_plate != nullptr) {
+        const Print *current_print = current_plate->fff_print();
+        if (current_print != nullptr && !current_print->print_statistics().estimated_normal_print_time.empty()) {
+            output_file = fs::path(current_print->print_statistics().finalize_output_path(output_file.string()));
+        } else if (current_plate->is_slice_result_valid() && current_plate->get_slice_result() != nullptr) {
+            const auto &estimated_stats = current_plate->get_slice_result()->print_statistics;
+            const float normal_time = estimated_stats.modes[static_cast<size_t>(PrintEstimatedStatistics::ETimeMode::Normal)].time;
+            if (normal_time > 0.0f) {
+                std::string filename = output_file.string();
+                const std::string normal_time_str = short_time(get_time_dhms(normal_time));
+                boost::replace_all(filename, "{print_time}", normal_time_str);
+                boost::replace_all(filename, "{normal_print_time}", normal_time_str);
+                const float silent_time = estimated_stats.modes[static_cast<size_t>(PrintEstimatedStatistics::ETimeMode::Stealth)].time;
+                if (silent_time > 0.0f)
+                    boost::replace_all(filename, "{silent_print_time}", short_time(get_time_dhms(silent_time)));
+                output_file = fs::path(filename);
+            }
+        }
+    }
+
+    std::string name = output_file.filename().string();
+    name = filter_characters(name, "<>[]:/\\|?*\"");
+    if (name.empty() || name.front() == '.')
+        name = "Untitled.gcode";
+    if (fs::path(name).extension() != ".gcode")
+        name += ".gcode";
+    return name;
+}
+
 void Plater::set_project_filename(const wxString& filename)
 {
     p->set_project_filename(filename);

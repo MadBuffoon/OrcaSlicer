@@ -499,13 +499,13 @@ Turns the camera stream on or off. This is the only printer-side change these en
 
 ### `GET /v1/devices/{id}/camera/snapshot`
 
-Turns the camera on if it was off, waits for the first JPEG frame, saves it, and turns the camera back off if it was off before. Returns `snapshot_path` and `snapshot_time`. Optional `timeout` is 15 seconds.
+Turns the camera on if it was off, waits for the first JPEG frame, saves it, and turns the camera back off if it was off before. The frame URL comes from `camera.start_monitor` when the printer returns one. Otherwise the snapshot uses the printer IP from the connection, the gateway device list, or discovery. Encrypted frames are decrypted the same way the Device page does. Returns `snapshot_path` and `snapshot_time`. Optional `timeout` is 15 seconds.
 
 ### `GET /v1/print/status`
 
 Optional query: `?device_id=...&auto_connect=1&snapshot=1`
 
-Returns a compact `summary` with filename, state, progress (`virtual_sdcard.progress`), `current_layer` / `total_layer`, `print_duration`, remaining time, and temperatures.
+Returns a compact `summary` with filename, state, progress (`virtual_sdcard.progress`), `current_layer` / `total_layer`, `print_duration`, remaining time, `estimated_total` from the sliced plate when known, and temperatures. If the printer's remaining time is missing or longer than that estimate, remaining time is `estimated_total - print_duration`, or is computed from progress.
 
 `auto_connect=1` selects the last or only known printer when none is connected.
 
@@ -518,10 +518,12 @@ These endpoints never send, start, pause, resume, or stop a print, and they neve
 Uploads or prepares the sliced job on the existing Snapmaker/U1 connection path. **This never starts a print.**
 
 ```json
-{ "device_id": "optional-device-id" }
+{ "device_id": "optional-device-id", "filename": "optional-name.gcode" }
 ```
 
 If `confirm_start_print` is sent here, the request is rejected. Use `/v1/print/start` instead.
+
+The upload name defaults to the same name Orca's Send/Print dialog builds from the project or plate, filament, and print time. Optional `filename` overrides that name. Unsupported characters are removed, and the response includes the final `filename`.
 
 For a U1, this opens the existing **upload** preprocessing page (`send` page), not the print page.
 
@@ -530,6 +532,7 @@ For a U1, this opens the existing **upload** preprocessing page (`send` page), n
   "ok": true,
   "upload_only": true,
   "print_started": false,
+  "filename": "Chair Back B_PLA_2h2m.gcode",
   "note": "The job was prepared/uploaded only. Printing was not started."
 }
 ```
@@ -542,8 +545,10 @@ Starts a print only after both of these happen:
 2. A person clicks **Bed is clear, start print** in the slicer dialog.
 
 ```json
-{ "confirm_start_print": true, "device_id": "optional-device-id" }
+{ "confirm_start_print": true, "device_id": "optional-device-id", "filename": "optional-name.gcode" }
 ```
+
+Optional `filename` uses the same default and sanitizing as `/v1/print/send`. The response includes the final `filename`.
 
 If the flag is missing, the API returns HTTP 400 and does not show a start flow.
 
